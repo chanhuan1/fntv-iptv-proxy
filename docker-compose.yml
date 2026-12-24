@@ -3,6 +3,38 @@ services:
     image: chanhuan01/fntv-iptv-proxy:latest
     container_name: fntv-iptv-proxy
     restart: unless-stopped
+    init: true
+    stop_grace_period: 10s
     network_mode: host
+    # Uncomment to enable Intel VAAPI hardware transcoding (x86_64 NAS).
+    # Replace 109 with your host's render GID: `stat -c '%g' /dev/dri/renderD128`
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "44"
+    #   - "109"
+    environment:
+      - TZ=Asia/Shanghai
+      - M3U_PATH=/config/iptv_channels.m3u
+      # Performance & transcoding options (uncomment as needed):
+      # - FFMPEG_HWACCEL=auto          # auto | vaapi | none
+      # - FFMPEG_VIDEO_MODE=transcode  # transcode | copy | auto (auto probes & copies H.264)
+      # - FFMPEG_AUDIO_MODE=transcode  # transcode | copy | auto (auto probes & copies AAC)
+      # - FFMPEG_PRESET=superfast      # ultrafast | superfast | veryfast
+      # - FFMPEG_LOW_LATENCY=true      # disables B-frames & lookahead for fast zapping & low RAM
+      # - FFMPEG_CRF=20
+      # - FFMPEG_MAXRATE=6000k
+      # - FFMPEG_BUFSIZE=12000k
+      # - FFMPEG_THREADS=2
+      # - FFMPEG_DEINTERLACE=true
+      # - FFMPEG_SCALE=                # e.g. 1280:-2 for 720p WAN downscaling
+      # - MAX_CONCURRENT=3
+      # - IDLE_TIMEOUT=30
+      # - WAITRESS_THREADS=32
+      # - PORT=18888
+      # - EPG_URL=http://epg.51zmt.top:8000/e.xml
+      # - PUBLIC_BASE_URL=
     volumes:
-      - ./iptv_channels.m3u:/app/iptv_channels.m3u:ro
+      - ./config:/config:ro
+    tmpfs:
+      - /tmp/hls:size=256m,mode=1777

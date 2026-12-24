@@ -1,0 +1,855 @@
+from __future__ import annotations
+
+import io
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import app as proxy_app  # noqa: E402
+
+
+class FakePopen:
+    """Controllable stand-in for subprocess.Popen."""
+
+    _next_pid = 10000
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        exit_code: int | None = None,
+        stderr_bytes: bytes = b"",
+        create_playlist: bool = False,
+        playlist_delay: float = 0.0,
+        playlist_body: bytes | None = None,
+        segments: dict[str, bytes] | None = None,
+    ) -> None:
+        FakePopen._next_pid += 1
+        self.pid = FakePopen._next_pid
+        self.cmd = cmd
+        self.returncode = exit_code
+        self.stderr = io.BytesIO(stderr_bytes)
+        self.terminated = False
+        self.killed = False
+        self.wait_calls = 0
+
+        out_playlist = Path(cmd[-1])
+        self.out_dir = out_playlist.parent
+        seg_template = Path(cmd[cmd.index("-hls_segment_filename") + 1]).name
+        first_seg_name = seg_template.replace("%03d", "000")
+        self.first_seg_name = first_seg_name
+        if playlist_body is None:
+            playlist_body = f"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\n{first_seg_name}\n".encode("utf-8")
+        if create_playlist:
+            def _writer() -> None:
+                if playlist_delay > 0:
+                    time.sleep(playlist_delay)
+                if self.returncode is None:
+                    self.out_dir.mkdir(parents=True, exist_ok=True)
+                    default_segs = {first_seg_name: b"TSDATA", "seg_000.ts": b"TSDATA"}
+                    for name, payload in (segments or default_segs).items():
+                        (self.out_dir / name).write_bytes(payload)
+                    out_playlist.write_bytes(playlist_body)
+
+            if playlist_delay > 0:
+                threading.Thread(target=_writer, daemon=True).start()
+            else:
+                _writer()
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.returncode is None:
+            self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls += 1
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+class TestImportAndConfig(unittest.TestCase):
+    def test_import_has_no_cleanup_thread_side_effect(self) -> None:
+        names = [t.name for t in threading.enumerate()]
+        self.assertNotIn("hls-cleanup", names)
+
+    def test_config_from_env_valid_and_invalid(self) -> None:
+        env = {
+            "M3U_PATH": "/custom/list.m3u",
+            "PORT": "19999",
+            "IDLE_TIMEOUT": "45",
+            "MAX_CONCURRENT": "5",
+            "WAITRESS_THREADS": "16",
+            "FFMPEG_PRESET": "veryfast",
+            "FFMPEG_CRF": "23",
+            "FFMPEG_MAXRATE": "4000k",
+            "FFMPEG_BUFSIZE": "8000k",
+            "FFMPEG_THREADS": "0",
+            "FFMPEG_DEINTERLACE": "false",
+            "FFMPEG_LOW_LATENCY": "false",
+            "FFMPEG_COPY_VIDEO": "true",
+            "FFMPEG_AUDIO_MODE": "auto",
+            "FFMPEG_HWACCEL": "none",
+            "FFMPEG_SCALE": "1280:-2",
+            "HLS_TIME": "4",
+            "HLS_INIT_TIME": "2",
+            "EPG_URL": "",
+            "PUBLIC_BASE_URL": "https://tv.example.com/",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            cfg = proxy_app.Config.from_env()
+
+        self.assertEqual(cfg.m3u_path, "/custom/list.m3u")
+        self.assertEqual(cfg.port, 19999)
+        self.assertEqual(cfg.idle_timeout, 45.0)
+        self.assertEqual(cfg.max_concurrent, 5)
+        self.assertEqual(cfg.waitress_threads, 16)
+        self.assertEqual(cfg.ffmpeg_preset, "veryfast")
+        self.assertEqual(cfg.ffmpeg_crf, 23)
+        self.assertEqual(cfg.ffmpeg_maxrate, "4000k")
+        self.assertEqual(cfg.ffmpeg_bufsize, "8000k")
+        self.assertEqual(cfg.ffmpeg_threads, 0)
+        self.assertFalse(cfg.ffmpeg_deinterlace)
+        self.assertFalse(cfg.ffmpeg_low_latency)
+        self.assertTrue(cfg.ffmpeg_copy_video)
+        self.assertEqual(cfg.ffmpeg_video_mode, "copy")
+        self.assertEqual(cfg.ffmpeg_audio_mode, "auto")
+        self.assertEqual(cfg.ffmpeg_hwaccel, "none")
+        self.assertEqual(cfg.ffmpeg_scale, "1280:-2")
+        self.assertEqual(cfg.hls_time, 4)
+        self.assertEqual(cfg.hls_init_time, 2)
+        self.assertEqual(cfg.epg_url, "")
+        self.assertEqual(cfg.public_base_url, "https://tv.example.com")
+
+        bad_env = {
+            "PORT": "not-a-number",
+            "MAX_CONCURRENT": "0",
+            "FFMPEG_CRF": "99",
+            "FFMPEG_DEINTERLACE": "maybe",
+            "FFMPEG_HWACCEL": "cuda",
+            "FFMPEG_SCALE": "1280;rm -rf /",
+            "WAITRESS_THREADS": "1",
+        }
+        with mock.patch.dict(os.environ, bad_env, clear=True):
+            cfg2 = proxy_app.Config.from_env()
+
+        self.assertEqual(cfg2.port, 18888)
+        self.assertEqual(cfg2.max_concurrent, 1)
+        self.assertEqual(cfg2.ffmpeg_crf, 51)
+        self.assertTrue(cfg2.ffmpeg_deinterlace)
+        self.assertEqual(cfg2.ffmpeg_hwaccel, "auto")
+        self.assertEqual(cfg2.ffmpeg_scale, "")
+        self.assertEqual(cfg2.waitress_threads, 4)
+
+
+class TestM3UParserAndGenerator(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_parse_m3u_handles_bom_directives_commas_and_protocols(self) -> None:
+        m3u = self.root / "channels.m3u"
+        content = (
+            '\ufeff#EXTINF:-1 tvg-id="1" tvg-name="CCTV-1" tvg-logo="http://a/1,2.png" group-title="央视",CCTV-1,高清\n'
+            "#EXTVLCOPT:network-caching=1000\n"
+            "\n"
+            "RTSP://10.0.0.1/ch1\n"
+            '#EXTINF:-1 tvg-name="NoCommaFallback" tvg-logo="http://a/3,4.png"\n'
+            "#EXTGRP:卫视频道\n"
+            "https://10.0.0.2/live.m3u8\n"
+            "#EXTINF:-1,BadScheme\n"
+            "mms://unsupported/stream\n"
+            "rtsp://orphan/no-extinf\n"
+            "#EXTINF:-1,MulticastRTP\n"
+            "#KODIPROP:inputstream=inputstream.adaptive\n"
+            "rtp://239.0.0.1:1234\n"
+            "#EXTINF:-1,HTTPStream\n"
+            "HTTP://10.0.0.3/live.ts\n"
+            "#EXTINF:-1,DuplicateURL\n"
+            "RTSP://10.0.0.1/ch1\n"
+        )
+        m3u.write_text(content, encoding="utf-8")
+
+        channels, source_epg = proxy_app.parse_m3u(m3u)
+        self.assertIsNone(source_epg)
+        self.assertEqual(len(channels), 5)
+
+        ch0 = channels[0]
+        self.assertEqual(ch0["name"], "CCTV-1,高清")
+        self.assertEqual(ch0["extras"]["tvg-id"], "1")
+        self.assertEqual(ch0["extras"]["tvg-logo"], "http://a/1,2.png")
+        self.assertEqual(ch0["url"], "RTSP://10.0.0.1/ch1")
+
+        ch1 = channels[1]
+        self.assertEqual(ch1["name"], "NoCommaFallback")
+        self.assertEqual(ch1["extras"]["group-title"], "卫视频道")
+        self.assertEqual(ch1["url"], "https://10.0.0.2/live.m3u8")
+
+        self.assertEqual(channels[2]["name"], "MulticastRTP")
+        self.assertEqual(channels[2]["url"], "rtp://239.0.0.1:1234")
+        self.assertEqual(channels[3]["url"], "HTTP://10.0.0.3/live.ts")
+
+        # Duplicate URL gets distinct deterministic suffix
+        self.assertEqual(channels[4]["slug"], f"{ch0['slug']}_2")
+
+    def test_parse_m3u_extracts_epg_and_keeps_slugs_stable(self) -> None:
+        m3u1 = self.root / "v1.m3u"
+        m3u1.write_text(
+            '#EXTM3U x-tvg-url="http://custom.epg/e.xml"\n'
+            "#EXTINF:-1,Ch1\nrtsp://10.0.0.1/1\n"
+            "#EXTINF:-1,Ch2\nrtsp://10.0.0.1/2\n",
+            encoding="utf-8",
+        )
+        m3u2 = self.root / "v2.m3u"
+        m3u2.write_text(
+            "#EXTM3U\n"
+            "#EXTINF:-1,Ch2\nrtsp://10.0.0.1/2\n",
+            encoding="utf-8",
+        )
+
+        ch_v1, epg1 = proxy_app.parse_m3u(m3u1)
+        ch_v2, _ = proxy_app.parse_m3u(m3u2)
+        self.assertEqual(epg1, "http://custom.epg/e.xml")
+        self.assertEqual(ch_v1[1]["slug"], ch_v2[0]["slug"])
+
+    def test_generate_proxy_m3u_formatting_and_tvg_id(self) -> None:
+        channels = [
+            {
+                "slug": "ch_12345678",
+                "name": "CCTV-1,高清",
+                "url": "rtsp://10.0.0.1/1",
+                "extras": {
+                    "tvg-id": "1",
+                    "tvg-name": "CCTV-1",
+                    "tvg-logo": "http://logo/1.png",
+                    "group-title": "央视",
+                },
+            }
+        ]
+        out = proxy_app.generate_proxy_m3u(channels, "https://tv.example.com", proxy_app.DEFAULT_EPG_URL)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], '#EXTM3U x-tvg-url="http://epg.51zmt.top:8000/e.xml"')
+        self.assertEqual(
+            lines[1],
+            '#EXTINF:-1 tvg-id="1" tvg-name="CCTV-1" tvg-logo="http://logo/1.png" group-title="央视",CCTV-1,高清',
+        )
+        self.assertNotIn(" ,", lines[1])
+        self.assertEqual(lines[2], "https://tv.example.com/ch_12345678/index.m3u8")
+
+        out_no_epg = proxy_app.generate_proxy_m3u(channels, "http://127.0.0.1:18888", "")
+        self.assertEqual(out_no_epg.splitlines()[0], "#EXTM3U")
+
+
+class TestFFmpegCommandBuilder(unittest.TestCase):
+    def test_rtsp_cmd_flags(self) -> None:
+        cfg = proxy_app.Config(ffmpeg_scale="1280:-2")
+        cmd = proxy_app.build_ffmpeg_cmd("rtsp://10.0.0.1/live", Path("/tmp/hls/s1"), cfg, session_gen=7)
+        self.assertIn("-fflags", cmd)
+        self.assertEqual(cmd[cmd.index("-fflags") + 1], "+nobuffer")
+        self.assertIn("-rtsp_transport", cmd)
+        self.assertIn("-timeout", cmd)
+        self.assertNotIn("-rw_timeout", cmd)
+        self.assertNotIn("-rtsp_flags", cmd)
+        self.assertIn("-pix_fmt", cmd)
+        self.assertEqual(cmd[cmd.index("-pix_fmt") + 1], "yuv420p")
+        self.assertIn("-tune", cmd)
+        self.assertEqual(cmd[cmd.index("-tune") + 1], "zerolatency")
+        self.assertIn("-g", cmd)
+        self.assertEqual(cmd[cmd.index("-g") + 1], "50")
+        self.assertIn("-force_key_frames", cmd)
+        self.assertEqual(
+            cmd[cmd.index("-force_key_frames") + 1],
+            "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+if(eq(n_forced,1),1,2)))",
+        )
+        self.assertIn("-ac", cmd)
+        self.assertEqual(cmd[cmd.index("-ac") + 1], "2")
+        self.assertIn("-sn", cmd)
+        self.assertIn("-dn", cmd)
+        self.assertIn("-vf", cmd)
+        self.assertEqual(cmd[cmd.index("-vf") + 1], "bwdif=mode=send_frame:parity=auto:deint=interlaced,scale=1280:-2")
+        self.assertIn("-maxrate", cmd)
+        self.assertIn("-bufsize", cmd)
+        self.assertIn("-muxdelay", cmd)
+        self.assertEqual(cmd[cmd.index("-muxdelay") + 1], "0")
+        self.assertTrue(cmd[cmd.index("-hls_segment_filename") + 1].endswith("seg_7_%03d.ts"))
+
+        hls_flags = cmd[cmd.index("-hls_flags") + 1]
+        self.assertNotIn("append_list", hls_flags)
+        self.assertIn("delete_segments", hls_flags)
+        self.assertIn("omit_endlist", hls_flags)
+
+    def test_vaapi_cmd_flags(self) -> None:
+        cfg = proxy_app.Config(ffmpeg_hwaccel="vaapi", ffmpeg_maxrate="5000k", ffmpeg_bufsize="10000k")
+        cmd = proxy_app.build_ffmpeg_cmd("rtsp://10.0.0.1/live", Path("/tmp/hls/v1"), cfg, video_backend="vaapi")
+        self.assertIn("-vaapi_device", cmd)
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "h264_vaapi")
+        self.assertIn("format=nv12,hwupload", cmd[cmd.index("-vf") + 1])
+        self.assertIn("-rc_mode", cmd)
+        self.assertEqual(cmd[cmd.index("-rc_mode") + 1], "VBR")
+        self.assertIn("-bf", cmd)
+        for sw_only in ("-preset", "-crf", "-pix_fmt", "-tune"):
+            self.assertNotIn(sw_only, cmd)
+
+        cfg_cqp = proxy_app.Config(ffmpeg_hwaccel="vaapi", ffmpeg_maxrate="", ffmpeg_crf=22)
+        cmd_cqp = proxy_app.build_ffmpeg_cmd("rtsp://10.0.0.1/live", Path("/tmp/hls/v2"), cfg_cqp, video_backend="vaapi")
+        self.assertIn("-qp", cmd_cqp)
+        self.assertEqual(cmd_cqp[cmd_cqp.index("-qp") + 1], "22")
+        self.assertNotIn("-rc_mode", cmd_cqp)
+
+    def test_http_https_and_copy_video_cmd(self) -> None:
+        cfg = proxy_app.Config(ffmpeg_copy_video=True, ffmpeg_deinterlace=True)
+        for url in ("http://10.0.0.1/a.ts", "https://10.0.0.1/a.m3u8", "rtp://239.0.0.1:1234"):
+            cmd = proxy_app.build_ffmpeg_cmd(url, Path("/tmp/hls/s2"), cfg, copy_audio=True)
+            self.assertNotIn("-rtsp_transport", cmd)
+            self.assertNotIn("-timeout", cmd)
+            self.assertIn("-rw_timeout", cmd)
+            self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+            self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+            for forbidden in ("-vf", "-preset", "-crf", "-pix_fmt", "-g", "-force_key_frames", "-maxrate", "-bufsize", "-tune"):
+                self.assertNotIn(forbidden, cmd)
+
+
+class TestProxyManagerAndRoutes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.m3u = self.root / "iptv_channels.m3u"
+        self.hls = self.root / "hls"
+        self.m3u.write_text(
+            '#EXTM3U x-tvg-url="http://src.epg/e.xml"\n'
+            '#EXTINF:-1 tvg-id="c1" tvg-name="CCTV-1" group-title="央视",CCTV-1\n'
+            "rtsp://10.0.0.1/ch1\n"
+            '#EXTINF:-1 tvg-id="c2" tvg-name="CCTV-2" group-title="央视",CCTV-2\n'
+            "rtsp://10.0.0.1/ch2\n"
+            '#EXTINF:-1 tvg-id="c3" tvg-name="CCTV-3" group-title="央视",CCTV-3\n'
+            "http://10.0.0.1/ch3.ts\n"
+            '#EXTINF:-1 tvg-id="c4" tvg-name="CCTV-4" group-title="央视",CCTV-4\n'
+            "rtsp://10.0.0.1/ch4\n",
+            encoding="utf-8",
+        )
+        self.cfg = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            hls_dir=self.hls,
+            idle_timeout=30.0,
+            max_concurrent=3,
+            wait_playlist_timeout=0.6,
+            dead_source_cooldown=5.0,
+        )
+        self.mgr = proxy_app.ProxyManager(self.cfg)
+        self.mgr.reload_if_changed()
+        self.slugs = [ch["slug"] for ch in self.mgr.snapshot_channels()]
+        self.flask_app = proxy_app.create_app(self.mgr)
+        self.client = self.flask_app.test_client()
+
+    def tearDown(self) -> None:
+        self.mgr.shutdown()
+        self.tmp.cleanup()
+
+    def test_m3u_route_headers_and_forwarded_edge_cases(self) -> None:
+        resp = self.client.get(
+            "/iptv.m3u",
+            headers={
+                "X-Forwarded-Proto": "https, http",
+                "X-Forwarded-Host": "tv.example.com, 192.168.1.2:18888",
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("charset=utf-8", resp.headers["Content-Type"].lower())
+        self.assertIn("no-cache", resp.headers["Cache-Control"])
+        self.assertEqual(resp.headers["Access-Control-Allow-Origin"], "*")
+        text = resp.get_data(as_text=True)
+        self.assertIn('#EXTM3U x-tvg-url="http://src.epg/e.xml"', text)
+        self.assertIn(f"https://tv.example.com/{self.slugs[0]}/index.m3u8", text)
+
+        # Empty or malformed forwarded headers must fall back cleanly
+        for bad_headers in (
+            {"X-Forwarded-Proto": "", "X-Forwarded-Host": "   "},
+            {"X-Forwarded-Proto": "javascript", "X-Forwarded-Host": "evil.com/inject"},
+        ):
+            resp_bad = self.client.get("/iptv.m3u", headers=bad_headers)
+            text_bad = resp_bad.get_data(as_text=True)
+            self.assertNotIn(":///", text_bad)
+            self.assertNotIn("evil.com", text_bad)
+            self.assertIn(f"http://localhost/{self.slugs[0]}/index.m3u8", text_bad)
+
+    def test_missing_or_directory_m3u_does_not_crash(self) -> None:
+        dir_m3u = self.root / "dir_instead_of_file.m3u"
+        dir_m3u.mkdir()
+        mgr_dir = proxy_app.ProxyManager(proxy_app.Config(m3u_path=str(dir_m3u), hls_dir=self.hls))
+        mgr_dir.reload_if_changed()
+        self.assertEqual(mgr_dir.snapshot_channels(), [])
+
+        mgr_missing = proxy_app.ProxyManager(
+            proxy_app.Config(m3u_path=str(self.root / "missing.m3u"), hls_dir=self.hls)
+        )
+        mgr_missing.reload_if_changed()
+        self.assertEqual(mgr_missing.snapshot_channels(), [])
+
+    def test_serve_file_validation_order_and_path_safety(self) -> None:
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            spawned.append(cmd)
+            return FakePopen(cmd, create_playlist=True)
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            # Invalid filenames must 404 BEFORE starting ffmpeg
+            for bad in (
+                f"/{self.slugs[0]}/nonexistent.txt",
+                f"/{self.slugs[0]}/index.m3u8.tmp",
+                f"/{self.slugs[0]}/..%5capp.py",
+                f"/{self.slugs[0]}/seg_000.ts",  # segment with no active stream must NOT spawn ffmpeg
+                "/bad..slug/index.m3u8",
+                "/unknown_slug/index.m3u8",
+            ):
+                r = self.client.get(bad)
+                self.assertEqual(r.status_code, 404, msg=f"expected 404 for {bad}")
+            self.assertEqual(len(spawned), 0)
+
+            # Requesting valid index.m3u8 spawns once and serves playlist + segment
+            r_m3u8 = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r_m3u8.status_code, 200)
+            self.assertIn("no-store", r_m3u8.headers["Cache-Control"])
+            self.assertEqual(r_m3u8.headers["Access-Control-Allow-Origin"], "*")
+            self.assertEqual(len(spawned), 1)
+
+            r_ts = self.client.get(f"/{self.slugs[0]}/seg_1_000.ts")
+            self.assertEqual(r_ts.status_code, 200)
+            self.assertEqual(r_ts.data, b"TSDATA")
+            self.assertEqual(r_ts.headers["Content-Length"], "6")
+            self.assertIn("immutable", r_ts.headers["Cache-Control"])
+            self.assertEqual(len(spawned), 1)
+
+            # Missing segment returns 404 (not 500) and does not respawn
+            r_missing_ts = self.client.get(f"/{self.slugs[0]}/seg_999.ts")
+            self.assertEqual(r_missing_ts.status_code, 404)
+            self.assertEqual(len(spawned), 1)
+
+    def test_dead_proc_reaped_before_eviction_and_health(self) -> None:
+        procs: dict[str, FakePopen] = {}
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            p = FakePopen(cmd, create_playlist=True)
+            procs[cmd[cmd.index("-i") + 1]] = p
+            return p
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            for slug in self.slugs[:3]:
+                self.assertEqual(self.client.get(f"/{slug}/index.m3u8").status_code, 200)
+
+            # Simulate channel 3's ffmpeg exiting unexpectedly
+            dead_proc = procs["http://10.0.0.1/ch3.ts"]
+            dead_proc.returncode = 1
+
+            # /health must reap the dead process and report 2, not 3
+            h = self.client.get("/health").get_json()
+            self.assertEqual(h["active_streams"], 2)
+            self.assertEqual(h["channels"], 4)
+            # Dead proc must NOT receive kill/terminate signal (PID reuse protection)
+            self.assertFalse(dead_proc.terminated)
+            self.assertFalse(dead_proc.killed)
+
+            # Starting channel 4 must NOT evict live channel 1 or 2
+            self.assertEqual(self.client.get(f"/{self.slugs[3]}/index.m3u8").status_code, 200)
+            self.assertFalse(procs["rtsp://10.0.0.1/ch1"].terminated)
+            self.assertFalse(procs["rtsp://10.0.0.1/ch2"].terminated)
+
+    def test_hot_reload_stops_removed_channel_and_preserves_other_channels(self) -> None:
+        procs: dict[str, FakePopen] = {}
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            p = FakePopen(cmd, create_playlist=True)
+            procs[cmd[cmd.index("-i") + 1]] = p
+            return p
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            self.assertEqual(self.client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+            self.assertEqual(self.client.get(f"/{self.slugs[1]}/index.m3u8").status_code, 200)
+            out_dir_ch1 = procs["rtsp://10.0.0.1/ch1"].out_dir
+            self.assertTrue(out_dir_ch1.exists())
+
+            # Atomic replace removing ch1 (also tests inode change detection)
+            tmp_m3u = self.root / "iptv_channels.m3u.new"
+            tmp_m3u.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:-1,CCTV-2\n"
+                "rtsp://10.0.0.1/ch2\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_m3u, self.m3u)
+
+            # ch2 stays alive without restart or cross-talk; ch1 is terminated and cleaned up
+            self.assertEqual(self.client.get(f"/{self.slugs[1]}/index.m3u8").status_code, 200)
+            self.assertTrue(procs["rtsp://10.0.0.1/ch1"].terminated)
+            self.assertFalse(procs["rtsp://10.0.0.1/ch2"].terminated)
+            self.assertFalse(out_dir_ch1.exists())
+            self.assertEqual(self.client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 404)
+
+    def test_dead_source_returns_502_with_cooldown_and_stderr_logging(self) -> None:
+        spawn_count = 0
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            nonlocal spawn_count
+            spawn_count += 1
+            return FakePopen(cmd, exit_code=1, stderr_bytes=b"Connection refused\n", create_playlist=False)
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            with self.assertLogs("iptv", level="WARNING") as cm:
+                r1 = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r1.status_code, 502)
+            self.assertEqual(spawn_count, 1)
+            self.assertTrue(any("Connection refused" in line for line in cm.output))
+
+            # Immediate retry during cooldown returns 502 without respawning ffmpeg
+            r2 = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r2.status_code, 502)
+            self.assertEqual(spawn_count, 1)
+
+    def test_timeout_returns_504_and_cleans_up_dir(self) -> None:
+        created: list[FakePopen] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            p = FakePopen(cmd, create_playlist=False)
+            created.append(p)
+            return p
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            r = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r.status_code, 504)
+            self.assertTrue(created[0].terminated)
+            self.assertFalse(created[0].out_dir.exists())
+
+    def test_evicted_waiter_returns_503_immediately(self) -> None:
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            # Never writes playlist; stays alive
+            return FakePopen(cmd, create_playlist=False)
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            session, err = self.mgr.ensure_stream(self.slugs[0])
+            self.assertIsNone(err)
+            assert session is not None
+
+            def evict_soon() -> None:
+                time.sleep(0.1)
+                with self.mgr._lock:
+                    self.mgr._procs.pop(self.slugs[0], None)
+
+            t = threading.Thread(target=evict_soon, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            content, status = self.mgr.wait_for_playlist(session)
+            elapsed = time.monotonic() - t0
+            t.join(timeout=1.0)
+
+            self.assertIsNone(content)
+            self.assertEqual(status, 503)
+            self.assertLess(elapsed, 0.5)
+
+    def test_idle_cleanup_removes_session_dir_and_late_ts_does_not_respawn(self) -> None:
+        created: list[FakePopen] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            p = FakePopen(cmd, create_playlist=True)
+            created.append(p)
+            return p
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            self.assertEqual(self.client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+            session = self.mgr._procs[self.slugs[0]]
+            # Even if idle_timeout just elapsed before cleanup loop ran, fetching seg_000.ts refreshes access
+            session.last_access = time.monotonic() - 35.0
+            r_ts = self.client.get(f"/{self.slugs[0]}/seg_000.ts")
+            self.assertEqual(r_ts.status_code, 200)
+            self.assertEqual(r_ts.data, b"TSDATA")
+            self.assertEqual(len(created), 1)
+
+            # After genuine idle cleanup, dir is gone and subsequent .ts returns 404 without spawning
+            session.last_access = time.monotonic() - 35.0
+            self.mgr.cleanup_idle()
+            self.assertTrue(created[0].terminated)
+            self.assertFalse(created[0].out_dir.exists())
+
+            r_ts2 = self.client.get(f"/{self.slugs[0]}/seg_000.ts")
+            self.assertEqual(r_ts2.status_code, 404)
+            self.assertEqual(len(created), 1)
+
+    def test_concurrent_reload_and_requests_no_500(self) -> None:
+        errors: list[Exception] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            return FakePopen(cmd, create_playlist=True)
+
+        def reloader() -> None:
+            for i in range(15):
+                try:
+                    tmp_file = self.root / f"m3u_{i}.tmp"
+                    if i % 2 == 0:
+                        tmp_file.write_text("#EXTM3U\n#EXTINF:-1,C1\nrtsp://10.0.0.1/ch1\n", encoding="utf-8")
+                    else:
+                        tmp_file.write_text("#EXTM3U\n#EXTINF:-1,C2\nrtsp://10.0.0.1/ch2\n", encoding="utf-8")
+                    for _attempt in range(5):
+                        try:
+                            os.replace(tmp_file, self.m3u)
+                            break
+                        except PermissionError:
+                            time.sleep(0.01)
+                    self.mgr.reload_if_changed()
+                except Exception as exc:
+                    errors.append(exc)
+
+        def requester(slug: str) -> None:
+            local_client = self.flask_app.test_client()
+            for _ in range(20):
+                try:
+                    r = local_client.get(f"/{slug}/index.m3u8")
+                    self.assertIn(r.status_code, {200, 404, 502, 503})
+                except Exception as exc:
+                    errors.append(exc)
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            threads = [
+                threading.Thread(target=reloader),
+                threading.Thread(target=requester, args=(self.slugs[0],)),
+                threading.Thread(target=requester, args=(self.slugs[1],)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+
+    def test_mark_stopping_unblocks_wait_and_cleanup_is_idempotent(self) -> None:
+        created: list[FakePopen] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            p = FakePopen(cmd, create_playlist=False)
+            created.append(p)
+            return p
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            session, err = self.mgr.ensure_stream(self.slugs[0])
+            self.assertIsNone(err)
+            assert session is not None
+
+            def trigger_stop() -> None:
+                time.sleep(0.08)
+                self.mgr.mark_stopping()
+
+            t = threading.Thread(target=trigger_stop, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            content, status = self.mgr.wait_for_playlist(session)
+            elapsed = time.monotonic() - t0
+            t.join(timeout=1.0)
+
+            self.assertIsNone(content)
+            self.assertEqual(status, 503)
+            self.assertLess(elapsed, 0.4)
+
+            self.mgr.shutdown()
+            self.mgr._terminate_session(session, reason="second call")
+            self.assertEqual(created[0].wait_calls, 1)
+            self.assertFalse(created[0].out_dir.exists())
+
+    def test_prepare_hls_dir_cleans_stale_entries(self) -> None:
+        stale_dir = self.hls / "old_session"
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "seg_000.ts").write_bytes(b"stale")
+        stale_file = self.hls / "stray.tmp"
+        stale_file.write_bytes(b"x")
+
+        self.mgr.prepare_hls_dir()
+        self.assertTrue(self.hls.exists())
+        self.assertEqual(list(self.hls.iterdir()), [])
+
+    def test_vaapi_auto_fallback_and_preserve_on_dead_source(self) -> None:
+        # Case A: VAAPI driver error -> transparent fallback to software libx264 in same request
+        seen_codecs: list[str] = []
+
+        def fake_popen_vaapi_fail(cmd: list[str], **_kwargs: object) -> FakePopen:
+            vcodec = cmd[cmd.index("-c:v") + 1]
+            seen_codecs.append(vcodec)
+            if vcodec == "h264_vaapi":
+                return FakePopen(cmd, exit_code=1, stderr_bytes=b"Failed to create a VAAPI device\n", create_playlist=False)
+            return FakePopen(cmd, create_playlist=True)
+
+        with mock.patch("app.is_vaapi_available", return_value=True), \
+             mock.patch("app.subprocess.Popen", side_effect=fake_popen_vaapi_fail):
+            r = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(seen_codecs, ["h264_vaapi", "libx264"])
+            self.assertTrue(self.mgr._vaapi_disabled)
+            self.assertEqual(self.client.get("/health").get_json()["hwaccel"], "software")
+
+        # Case B: Dead RTSP source while VAAPI works -> returns 502 without disabling VAAPI
+        mgr2 = proxy_app.ProxyManager(self.cfg)
+        mgr2.reload_if_changed()
+        client2 = proxy_app.create_app(mgr2).test_client()
+        seen2: list[str] = []
+
+        def fake_popen_dead_rtsp(cmd: list[str], **_kwargs: object) -> FakePopen:
+            seen2.append(cmd[cmd.index("-c:v") + 1])
+            return FakePopen(cmd, exit_code=1, stderr_bytes=b"rtsp://10.0.0.1/ch1: Connection refused\n", create_playlist=False)
+
+        try:
+            with mock.patch("app.is_vaapi_available", return_value=True), \
+                 mock.patch("app.subprocess.Popen", side_effect=fake_popen_dead_rtsp):
+                r2 = client2.get(f"/{self.slugs[0]}/index.m3u8")
+                self.assertEqual(r2.status_code, 502)
+                self.assertEqual(seen2, ["h264_vaapi"])
+                self.assertFalse(mgr2._vaapi_disabled)
+        finally:
+            mgr2.shutdown()
+
+    def test_auto_codec_probe_caching_and_passthrough(self) -> None:
+        auto_cfg = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            hls_dir=self.hls / "auto",
+            ffmpeg_video_mode="auto",
+            ffmpeg_audio_mode="auto",
+            ffmpeg_hwaccel="none",
+            wait_playlist_timeout=0.6,
+        )
+        mgr = proxy_app.ProxyManager(auto_cfg)
+        mgr.reload_if_changed()
+        client = proxy_app.create_app(mgr).test_client()
+        spawned: list[list[str]] = []
+        probe_calls: list[str] = []
+
+        def fake_probe(url: str, _cfg: proxy_app.Config) -> proxy_app.ProbeResult:
+            probe_calls.append(url)
+            if url.endswith("/ch1"):
+                return proxy_app.ProbeResult(can_copy_video=True, can_copy_audio=True, probed_at=time.monotonic())
+            return proxy_app.ProbeResult(can_copy_video=False, can_copy_audio=False, probed_at=time.monotonic())
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            spawned.append(cmd)
+            return FakePopen(cmd, create_playlist=True)
+
+        try:
+            with mock.patch("app.probe_stream", side_effect=fake_probe), \
+                 mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+                self.assertEqual(client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+                self.assertEqual(spawned[0][spawned[0].index("-c:v") + 1], "copy")
+                self.assertEqual(spawned[0][spawned[0].index("-c:a") + 1], "copy")
+
+                self.assertEqual(client.get(f"/{self.slugs[1]}/index.m3u8").status_code, 200)
+                self.assertEqual(spawned[1][spawned[1].index("-c:v") + 1], "libx264")
+                self.assertEqual(spawned[1][spawned[1].index("-c:a") + 1], "aac")
+
+                # Stop ch1 and restart it: probe cache must prevent re-probing
+                mgr._procs[self.slugs[0]].last_access = time.monotonic() - 60.0
+                mgr.cleanup_idle()
+                self.assertEqual(client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+                self.assertEqual(probe_calls.count("rtsp://10.0.0.1/ch1"), 1)
+        finally:
+            mgr.shutdown()
+
+    def test_m3u_render_cache_and_invalidation(self) -> None:
+        with mock.patch("app.generate_proxy_m3u", wraps=proxy_app.generate_proxy_m3u) as spy:
+            r1 = self.client.get("/iptv.m3u")
+            r2 = self.client.get("/iptv.m3u")
+            self.assertEqual(r1.data, r2.data)
+            self.assertEqual(spy.call_count, 1)
+
+            # Update M3U -> cache must invalidate immediately
+            tmp_m3u = self.root / "m3u_cache_inv.tmp"
+            tmp_m3u.write_text("#EXTM3U\n#EXTINF:-1,NewCh\nrtsp://10.0.0.9/new\n", encoding="utf-8")
+            os.replace(tmp_m3u, self.m3u)
+            r3 = self.client.get("/iptv.m3u")
+            self.assertIn(b"NewCh", r3.data)
+            self.assertEqual(spy.call_count, 2)
+
+    def test_ensure_stream_reaps_dead_proc_without_deadlock_on_early_return(self) -> None:
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            return FakePopen(cmd, create_playlist=True)
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            self.assertEqual(self.client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+            self.mgr._procs[self.slugs[0]].proc.returncode = 1
+            # Request unknown slug while dead proc exists in _procs: must reap without deadlocking
+            r = self.client.get("/nonexistent_slug/index.m3u8")
+            self.assertEqual(r.status_code, 404)
+            self.assertEqual(self.client.get("/health").get_json()["active_streams"], 0)
+
+    def test_real_waitress_server_http_and_close(self) -> None:
+        import http.client
+        from waitress import create_server
+
+        server = create_server(self.flask_app, host="127.0.0.1", port=0, threads=8)
+        port = server.effective_port
+        t = threading.Thread(target=server.run, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b'"active_streams":0', resp.read().replace(b" ", b""))
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"4 channels", resp.read())
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/iptv.m3u", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("charset=utf-8", resp.headers["Content-Type"].lower())
+                body = resp.read().decode("utf-8")
+                self.assertIn(f"http://127.0.0.1:{port}/{self.slugs[0]}/index.m3u8", body)
+
+            # Verify zero-copy wsgi.file_wrapper TS streaming over real Waitress TCP server
+            ts_payload = b"G" * (128 * 1024)
+            with mock.patch(
+                "app.subprocess.Popen",
+                side_effect=lambda cmd, **_kw: FakePopen(
+                    cmd,
+                    create_playlist=True,
+                    segments={"seg_1_000.ts": ts_payload},
+                ),
+            ):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/{self.slugs[0]}/index.m3u8", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn(b"seg_1_000.ts", resp.read())
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/{self.slugs[0]}/seg_1_000.ts", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers["Content-Length"], str(len(ts_payload)))
+                    self.assertIn("immutable", resp.headers["Cache-Control"])
+                    self.assertEqual(resp.read(), ts_payload)
+
+            # Raw HTTP path-traversal probes must never 500
+            for raw_path in (f"/{self.slugs[0]}/..", f"/{self.slugs[0]}/.", f"/{self.slugs[0]}/..%2fapp.py"):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request("GET", raw_path)
+                r = conn.getresponse()
+                r.read()
+                conn.close()
+                self.assertEqual(r.status, 404, msg=f"expected 404 for {raw_path}")
+        finally:
+            server.close()
+            t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()

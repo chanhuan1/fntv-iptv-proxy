@@ -1,75 +1,75 @@
 # 飞牛 IPTV 代理
 
-将运营商 RTSP 直播源实时转码为 HLS 流，让飞牛影视内外网均可播放 IPTV 频道。
+将运营商 RTSP / HTTP(S) / RTP / UDP 直播源实时转码为标准 HLS 流，让飞牛影视内外网均可流畅播放 IPTV 频道。
 
 ## 工作流程
 
 ```mermaid
 flowchart LR
-    A[飞牛请求] --> B{频道有效?}
+    A[飞牛请求] --> B{路径与频道有效?}
     B -->|否| C[404]
-    B -->|是| D{ffmpeg 运行?}
-    D -->|否| E[启动转码]
-    D -->|是| F[等待切片]
+    B -->|是| D{ffmpeg 运行中?}
+    D -->|否| E[按协议/硬解/直通启动]
+    D -->|是| F[等待或直出切片]
     E --> F
-    F --> G{有数据?}
-    G -->|是| H[返回 HLS]
-    G -->|否| I[返回空]
-    J[空闲30秒] -.-> K[自动杀进程]
-    L[编辑M3U] -.-> M[热加载]
+    F --> G{切片就绪?}
+    G -->|是| H[零拷贝流式返回 HLS]
+    G -->|否| I[VAAPI自动降级 或 502/504冷却]
+    J[空闲超时] -.-> K[停进程并清理切片]
+    L[编辑 M3U] -.-> M[目录热加载 + 清理失效流]
 ```
 
 ## 特性
 
-- **按需转码** — 点播时才启动 ffmpeg，不看自动释放，节省 NAS 资源
-- **M3U 热加载** — 编辑频道文件秒级生效，无需重启容器
-- **URL 导入** — 支持飞牛 URL 导入方式，改完频道列表刷新即可
-- **死源保护** — RTSP 源连接超时自动跳过，不阻塞其他频道
-- **台标支持** — 支持 tvg-logo，飞牛可自动拉取频道图标
-- **生产级服务** — Waitress WSGI 服务器，比 Flask 开发服务器更稳定
-- **并发控制** — 最多同时转码 3 个频道（可调），CPU 内存有硬上限
-- **日志输出** — 启动信息和 ffmpeg 启停事件可查看
+- **极速换台与低延迟** — `-fflags +nobuffer` + `-tune zerolatency` + 基于 `prev_forced_t` 的 1 秒首片关键帧（兼容非零 PTS 直播流）+ `-muxdelay 0`，首帧起播大幅缩短且单路内存占用更低
+- **Intel VAAPI 硬编与自动降级** — `x86_64` 镜像内置 `intel-media-driver` / `libva-intel-driver`，挂载 `/dev/dri` 即自动启用 GPU 硬件编码（大幅降低 NAS CPU 占用），驱动异常时自动无缝回退软编 `libx264`
+- **智能编码直通（`auto` / `copy`）** — 支持按频道自动探测（带结果缓存），已是 8-bit H.264 / 立体声 AAC 的源直接 `-c copy` 近零 CPU 转发，MPEG-2 / 1080i / 10-bit 源自动转码
+- **零拷贝 I/O 与高效缓存** — `.ts` 切片通过 WSGI `file_wrapper` 64KB 分块流式直传（不整包读入 Python 堆内存），带会话代数前缀避免重启串片并启用安全缓存；`/iptv.m3u` 内置渲染缓存；Linux 下 Waitress 启用 `poll()` 事件循环
+- **画质与兼容性保障** — 强制 8-bit `yuv420p`、智能反交错（1080i 源不拉丝）、立体声 AAC、VBV 码率上限与可选分辨率缩放，兼顾内网画质与外网上行带宽
+- **多协议与可靠热加载** — 支持 `rtsp/rtsps/http/https/rtp/udp`；目录挂载兼容原子保存与 UTF-8 BOM；基于 URL 生成稳定频道 ID，增删改频道不串台
+- **生产运维友好** — 全环境变量配置、FFmpeg 错误日志透出、`/health` 运行时指标、`HEALTHCHECK` 健康检查、`SIGTERM` 秒级优雅停止，支持 `linux/amd64` 与 `linux/arm64`
 
 ## 背景
 
-国内运营商 IPTV 直播源通常是 **RTSP 协议 + MPEG-2 编码**，而飞牛影视只支持 **HTTP/HLS 协议 + H.264 编码**，无法直接播放。
+国内运营商 IPTV 直播源通常是 **RTSP 协议 + MPEG-2 / 1080i / 10-bit 编码**，而飞牛影视（及常见 Web/移动端播放器）需要 **HTTP/HLS 协议 + 8-bit H.264/AAC 编码**。
 
-本代理在收到飞牛的播放请求时自动启动 ffmpeg，将 RTSP 流转码为 HLS 切片并通过 HTTP 输出。配合反向代理可实现内外网统一播放。
+本代理在收到飞牛的播放请求时自动按需启动 ffmpeg，将直播源转码（或直通）为标准 HLS 切片并通过 HTTP 输出，配合反向代理即可实现内外网统一播放。
 
 ## 前提条件
 
-- 一台能跑 Docker 的 NAS 或服务器
+- 一台支持 Docker 的 NAS 或服务器（`amd64` / `arm64`）
 - 已安装飞牛影视
 - 有可用的运营商 IPTV 直播源
 
 ## 第一步：准备频道文件
 
-只需一个文件 `iptv_channels.m3u`，包含你的所有 IPTV 频道，直接写 RTSP 地址即可：
+在 NAS 上创建目录结构（推荐挂载目录，避免单文件挂载导致编辑器保存后热加载失效或未建文件时启动失败）：
 
+```text
+iptv-proxy/
+├── docker-compose.yml
+└── config/
+    └── iptv_channels.m3u
 ```
-#EXTM3U
-#EXTINF:-1 tvg-name="CCTV-1高清" tvg-logo="http://epg.51zmt.top:8000/tb1/CCTV/CCTV1.png" group-title="央视频道",CCTV-1高清
+
+在 `config/iptv_channels.m3u` 中写入你的 IPTV 直播源（UTF-8 编码，兼容带 BOM、空行及 `#EXTVLCOPT` 等指令）：
+
+```m3u
+#EXTM3U x-tvg-url="http://epg.51zmt.top:8000/e.xml"
+#EXTINF:-1 tvg-id="1" tvg-name="CCTV-1高清" tvg-logo="http://epg.51zmt.top:8000/tb1/CCTV/CCTV1.png" group-title="央视频道",CCTV-1高清
 rtsp://123.147.xxx.xxx/xxxxxx
-#EXTINF:-1 tvg-name="CCTV-2高清" tvg-logo="http://epg.51zmt.top:8000/tb1/CCTV/CCTV2.png" group-title="央视频道",CCTV-2高清
+#EXTINF:-1 tvg-id="2" tvg-name="CCTV-2高清" tvg-logo="http://epg.51zmt.top:8000/tb1/CCTV/CCTV2.png" group-title="央视频道",CCTV-2高清
 rtsp://123.147.xxx.xxx/xxxxxx
 ```
 
-- `tvg-name` 和 `group-title` 控制飞牛里的显示名称和分组
-- `tvg-logo` 指定台标（可选，不填也可以）
-- 下一行直接写 RTSP 地址
-- 代理会自动分配 `ch1`、`ch2`…… 无需手动编号
+- `tvg-id`、`tvg-name`、`group-title` 控制飞牛中的节目单匹配、显示名称和分组
+- `tvg-logo` 指定台标（可选）
+- 支持 `rtsp://`、`rtsps://`、`http://`、`https://`、`rtp://`、`udp://`
+- 代理会按频道 URL 自动生成稳定 ID（`ch_xxxxxxxx`），增删或重排频道不会导致其他频道串台
 
-> 文件编码为 UTF-8，`channels.json` 不再需要。
+> 兼容旧版单文件挂载 `./iptv_channels.m3u:/app/iptv_channels.m3u:ro`，但强烈建议升级为 `./config:/config:ro` 目录挂载。
 
 ## 第二步：部署
-
-在 NAS 上创建目录，放入两个文件：
-
-```
-iptv-proxy/
-├── iptv_channels.m3u
-└── docker-compose.yml
-```
 
 `docker-compose.yml`：
 
@@ -79,74 +79,136 @@ services:
     image: chanhuan01/fntv-iptv-proxy:latest
     container_name: fntv-iptv-proxy
     restart: unless-stopped
+    init: true
+    stop_grace_period: 10s
     network_mode: host
+    # 如需开启 Intel 核显 VAAPI 硬编（x86_64 NAS），取消下方注释：
+    # 先在宿主机执行 `stat -c '%g' /dev/dri/renderD128` 获取 render 组 GID 并替换 109
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "44"
+    #   - "109"
+    environment:
+      - TZ=Asia/Shanghai
+      - M3U_PATH=/config/iptv_channels.m3u
+      # 混合源（同时含 H.264 和 MPEG-2）可取消注释开启自动直通：
+      # - FFMPEG_VIDEO_MODE=auto
+      # - FFMPEG_AUDIO_MODE=auto
     volumes:
-      - ./iptv_channels.m3u:/app/iptv_channels.m3u:ro
+      - ./config:/config:ro
+    tmpfs:
+      - /tmp/hls:size=256m,mode=1777
 ```
 
-启动容器。
+启动容器：
+
+```bash
+docker compose up -d
+```
 
 ## 第三步：导入飞牛影视
 
 **方式一：URL 导入（推荐）**
 
-添加直播源 → URL 导入，填入：
+在飞牛影视中：添加直播源 → URL 导入，填入：
 
-```
+```text
 http://NAS_IP:18888/iptv.m3u
 ```
 
-改了频道列表后飞牛刷新即可。
+修改 `config/iptv_channels.m3u` 后，在飞牛里点击刷新即可生效。
 
 **方式二：文件导入**
 
-上传 `iptv_channels.m3u` 文件。
+先通过浏览器访问 `http://NAS_IP:18888/iptv.m3u` 下载**代理生成的 M3U 文件**，再上传到飞牛影视。
+
+> 注意：不要直接上传原始的 `config/iptv_channels.m3u` 到飞牛影视（其中是 `rtsp://` 源地址，飞牛无法直接播放）。
 
 ## 管理频道
 
-直接编辑 NAS 上的 `iptv_channels.m3u`：
+直接编辑 `config/iptv_channels.m3u`：
 
-- **删除频道**：删掉对应的 `#EXTINF` 行和下一行 URL
-- **添加频道**：新增 `#EXTINF` 行和下一行 RTSP 地址，代理自动分配新 slug
-- **改名改分组**：修改 `tvg-name` 和 `group-title`
+- **删除频道**：删掉对应的 `#EXTINF` 行和 URL 行（代理会自动停掉对应转码进程）
+- **添加频道**：新增 `#EXTINF` 行和直播源 URL
+- **改名 / 改分组 / 改台标**：直接修改 `#EXTINF` 属性
 
-代理自动检测文件变化，无需重启。
+代理自动检测文件变更并热加载，无需重启容器。
 
-## 查看日志
+## 查看日志与运行状态
 
 ```bash
-docker logs fntv-iptv-proxy
+docker logs -f fntv-iptv-proxy
 ```
 
-正常输出示例：
+健康检查与实时性能状态：`GET http://NAS_IP:18888/health`
 
+```json
+{
+  "status": "ok",
+  "active_streams": 1,
+  "channels": 189,
+  "hwaccel": "vaapi",
+  "streams": {
+    "ch_a1b2c3d4": {
+      "video": "vaapi",
+      "audio": "aac",
+      "ready": true,
+      "uptime_s": 42.3,
+      "idle_s": 0.4
+    }
+  }
+}
 ```
-14:30:01 Starting IPTV Proxy — 189 channels in DB, 3 active in M3U
-14:30:01 Listening on http://0.0.0.0:18888
-14:30:01 M3U: http://NAS_IP:18888/iptv.m3u
-14:30:15 Starting ffmpeg for ch1
-14:32:00 Stopping ffmpeg for ch1
-```
 
-## 配置参数
+## 环境变量配置
 
-| 参数 | 默认值 | 说明 |
+| 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `IDLE_TIMEOUT` | 30 秒 | 频道空闲后关闭转码 |
-| `MAX_CONCURRENT` | 3 | 最大同时转码数 |
-| `-crf` | 20 | 画质（越小越清晰，CPU 越高） |
-| `-threads` | 1 | 编码线程数 |
+| `M3U_PATH` | 自动检测 | M3U 路径；未设置时依次查找 `/config/iptv_channels.m3u`、`iptv_channels.m3u` |
+| `PORT` | `18888` | 监听端口 |
+| `IDLE_TIMEOUT` | `30` | 频道空闲超时时间（秒，最小 `5`） |
+| `MAX_CONCURRENT` | `3` | 最大同时转码频道数（最小 `1`） |
+| `WAITRESS_THREADS` | `32` | HTTP 工作线程数（最小 `4`） |
+| `WAIT_PLAYLIST_TIMEOUT` | `12` | 首个 HLS 切片等待超时（秒） |
+| `DEAD_SOURCE_COOLDOWN` | `5` | 死源失败冷却时间（秒，`0` 为关闭） |
+| `EPG_URL` | 透传或 `http://epg.51zmt.top:8000/e.xml` | 强制指定 EPG 地址；设为空字符串 `""` 可关闭 `x-tvg-url` |
+| `PUBLIC_BASE_URL` | 自动识别 | 固定 `/iptv.m3u` 中的访问域名/地址（如 `https://tv.example.com`） |
+| `FFMPEG_HWACCEL` | `auto` | 硬件加速：`auto`（检测到 `/dev/dri` 自动启用 VAAPI，失败回退软编）/ `vaapi` / `none` |
+| `FFMPEG_VAAPI_DEVICE` | `/dev/dri/renderD128` | VAAPI 渲染节点路径 |
+| `FFMPEG_VIDEO_MODE` | `transcode` | 视频模式：`transcode`（转码）/ `copy`（全直通）/ `auto`（探测后对 8-bit 逐行 H.264 自动直通） |
+| `FFMPEG_AUDIO_MODE` | `transcode` | 音频模式：`transcode`（转码立体声 AAC）/ `copy`（直通）/ `auto`（立体声 AAC 自动直通） |
+| `FFMPEG_COPY_VIDEO` | `false` | 兼容旧参数，设为 `true` 等效 `FFMPEG_VIDEO_MODE=copy` |
+| `FFMPEG_PRESET` | `superfast` | x264 预设（`ultrafast`/`superfast`/`veryfast`） |
+| `FFMPEG_LOW_LATENCY` | `true` | 开启 `-tune zerolatency`，减少起播缓冲并降低内存占用 |
+| `FFMPEG_CRF` | `20` | 画质参数（`0`–`51`，越小越清晰、CPU 占用越高） |
+| `FFMPEG_MAXRATE` | `6000k` | 视频峰值码率上限（外网带宽较小可调低如 `3000k`，留空不限） |
+| `FFMPEG_BUFSIZE` | `12000k` | VBV 缓冲区大小（建议设为 `FFMPEG_MAXRATE` 的 2 倍） |
+| `FFMPEG_THREADS` | `2` | 每路软编线程数（`0` 为自动） |
+| `FFMPEG_GOP` | `50` | 最大关键帧间隔帧数 |
+| `FFMPEG_DEINTERLACE` | `true` | 智能反交错（仅对隔行源生效，1080p 源自动跳过） |
+| `FFMPEG_SCALE` | 空（原分辨率） | 可选缩放分辨率（如 `1280:-2` 降到 720p 节省 CPU 与外网带宽） |
+| `FFMPEG_AUDIO_BITRATE` | `128k` | AAC 立体声音频码率 |
+| `FFMPEG_TIMEOUT` | `5` | 拉流连接/读写超时（秒） |
+| `HLS_TIME` | `2` | 常规 HLS 切片时长（秒） |
+| `HLS_INIT_TIME` | `1` | 首个 HLS 切片时长（秒，越小换台越快） |
+| `HLS_LIST_SIZE` | `10` | 播放列表保留切片数量 |
+| `TZ` | `Asia/Shanghai` | 容器日志时区 |
+| `LOG_LEVEL` | `INFO` | 日志级别（`DEBUG`/`INFO`/`WARNING`/`ERROR`） |
 
 ## 故障排查
 
 **导入 M3U 提示格式不正确**
-检查 URL 是否以 `http://` 或 `https://` 开头，飞牛不支持 `rtsp://`。
+确认导入的是代理地址 `http://NAS_IP:18888/iptv.m3u`（或从该地址下载的文件），不要直接上传含 `rtsp://` 的原始文件。
 
-**频道列表正常但无法播放**
-执行 `docker logs fntv-iptv-proxy` 查看是否有 ffmpeg 启动日志。无日志则说明 M3U 文件格式有问题。
+**频道列表正常但播放失败（502 / 504）**
+执行 `docker logs fntv-iptv-proxy` 查看 `[ffmpeg:...]` 错误日志，常见原因包括源地址失效、网络不通或运营商鉴权过期。
 
-**播放卡顿**
-降低 `MAX_CONCURRENT` 到 2 或 1，或调高 `-crf`（如 26）。
+**播放卡顿 / CPU 占用高 / 外网缓冲**
+- **首选**：Intel NAS 取消注释挂载 `/dev/dri` 开启 VAAPI 硬编，并在 `/health` 确认 `"hwaccel": "vaapi"`
+- **混合 H.264 源**：开启 `FFMPEG_VIDEO_MODE=auto` 和 `FFMPEG_AUDIO_MODE=auto`，已是 H.264/AAC 的频道几乎零 CPU 占用
+- **纯软编降载**：调低 `MAX_CONCURRENT`、提高 `FFMPEG_CRF`（如 `24`）、设为 `FFMPEG_PRESET=ultrafast` 或设置 `FFMPEG_SCALE=1280:-2`
+- **外网带宽受限**：调低 `FFMPEG_MAXRATE`（如 `3000k`）和 `FFMPEG_BUFSIZE`（如 `6000k`）
 
-**CPU/内存占用高**
-每个频道约占用 5-15% CPU 和 80MB 内存。换台后 30 秒自动释放。
+**热加载不生效**
+确保使用 `./config:/config:ro` 目录挂载，而非单文件挂载（编辑器原子保存会更换宿主机文件 inode）。

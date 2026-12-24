@@ -1,4 +1,9 @@
 channels.json
 *.m3u
+config/*.m3u
 mediamtx.yml
 .DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
