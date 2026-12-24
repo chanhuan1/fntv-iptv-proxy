@@ -22,6 +22,7 @@ class FakePopen:
     """Controllable stand-in for subprocess.Popen."""
 
     _next_pid = 10000
+    _registry: dict[int, FakePopen] = {}
 
     def __init__(
         self,
@@ -36,6 +37,7 @@ class FakePopen:
     ) -> None:
         FakePopen._next_pid += 1
         self.pid = FakePopen._next_pid
+        FakePopen._registry[self.pid] = self
         self.cmd = cmd
         self.returncode = exit_code
         self.stderr = io.BytesIO(stderr_bytes)
@@ -332,6 +334,21 @@ class TestFFmpegCommandBuilder(unittest.TestCase):
 
 class TestProxyManagerAndRoutes(unittest.TestCase):
     def setUp(self) -> None:
+        FakePopen._registry.clear()
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            proc = FakePopen._registry.get(pgid)
+            if proc is None:
+                raise ProcessLookupError(pgid)
+            if sig == getattr(proxy_app.signal, "SIGKILL", 9):
+                proc.kill()
+            else:
+                proc.terminate()
+
+        self._killpg_patcher = mock.patch.object(proxy_app.os, "killpg", side_effect=fake_killpg, create=True)
+        self._killpg_patcher.start()
+        self.addCleanup(self._killpg_patcher.stop)
+
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.m3u = self.root / "iptv_channels.m3u"
@@ -672,6 +689,19 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
             self.mgr._terminate_session(session, reason="second call")
             self.assertEqual(created[0].wait_calls, 1)
             self.assertFalse(created[0].out_dir.exists())
+
+    def test_posix_signal_proc_uses_killpg_only_when_alive(self) -> None:
+        alive = FakePopen(["ffmpeg", "-i", "rtsp://x", "-hls_segment_filename", "/tmp/seg_%03d.ts", "/tmp/index.m3u8"])
+        dead = FakePopen(
+            ["ffmpeg", "-i", "rtsp://x", "-hls_segment_filename", "/tmp/seg_%03d.ts", "/tmp/index.m3u8"],
+            exit_code=1,
+        )
+        with mock.patch.object(proxy_app.os, "name", "posix"):
+            proxy_app.ProxyManager._signal_proc(alive, force=False)
+            proxy_app.ProxyManager._signal_proc(dead, force=False)
+        self.assertTrue(alive.terminated)
+        self.assertFalse(dead.terminated)
+        self.assertFalse(dead.killed)
 
     def test_prepare_hls_dir_cleans_stale_entries(self) -> None:
         stale_dir = self.hls / "old_session"
