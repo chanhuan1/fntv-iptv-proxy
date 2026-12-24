@@ -76,7 +76,7 @@ rtsp://123.147.xxx.xxx/xxxxxx
 ```yaml
 services:
   fntv-iptv-proxy:
-    image: chanhuan01/fntv-iptv-proxy:latest
+    image: ghcr.io/chanhuan1/fntv-iptv-proxy:latest
     container_name: fntv-iptv-proxy
     restart: unless-stopped
     init: true
