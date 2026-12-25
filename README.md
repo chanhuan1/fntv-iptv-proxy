@@ -71,6 +71,11 @@ rtsp://123.147.xxx.xxx/xxxxxx
 
 ## 第二步：部署
 
+镜像同步推送到以下两个仓库（均支持 `linux/amd64` 和 `linux/arm64`，任选其一即可）：
+
+- **GitHub Container Registry**：`ghcr.io/chanhuan1/fntv-iptv-proxy:latest`
+- **Docker Hub**：`chanhuan01/fntv-iptv-proxy:latest`
+
 `docker-compose.yml`：
 
 ```yaml
