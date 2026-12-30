@@ -329,8 +329,7 @@ class TestFFmpegCommandBuilder(unittest.TestCase):
     def test_rtsp_cmd_flags(self) -> None:
         cfg = proxy_app.Config(ffmpeg_scale="1280:-2")
         cmd = proxy_app.build_ffmpeg_cmd("rtsp://10.0.0.1/live", Path("/tmp/hls/s1"), cfg, session_gen=7)
-        self.assertIn("-fflags", cmd)
-        self.assertEqual(cmd[cmd.index("-fflags") + 1], "+nobuffer")
+        self.assertNotIn("-fflags", cmd)
         self.assertIn("-rtsp_transport", cmd)
         self.assertIn("-timeout", cmd)
         self.assertNotIn("-rw_timeout", cmd)
@@ -354,8 +353,10 @@ class TestFFmpegCommandBuilder(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-vf") + 1], "bwdif=mode=send_frame:parity=auto:deint=interlaced,scale=1280:-2")
         self.assertIn("-maxrate", cmd)
         self.assertIn("-bufsize", cmd)
-        self.assertIn("-muxdelay", cmd)
-        self.assertEqual(cmd[cmd.index("-muxdelay") + 1], "0")
+        self.assertNotIn("-muxdelay", cmd)
+        self.assertNotIn("-muxpreload", cmd)
+        self.assertIn("-avoid_negative_ts", cmd)
+        self.assertEqual(cmd[cmd.index("-avoid_negative_ts") + 1], "make_non_negative")
         self.assertTrue(cmd[cmd.index("-hls_segment_filename") + 1].endswith("seg_7_%03d.ts"))
 
         hls_flags = cmd[cmd.index("-hls_flags") + 1]

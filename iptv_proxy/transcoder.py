@@ -247,7 +247,6 @@ def build_ffmpeg_cmd(
         "-nostdin",
         "-hide_banner",
         "-loglevel", "error",
-        "-fflags", "+nobuffer",
     ]
 
     if video_backend in {"vaapi_full", "vaapi_nodeint"}:
@@ -369,8 +368,7 @@ def build_ffmpeg_cmd(
 
     seg_pattern = f"seg_{session_gen}_%03d.ts" if session_gen > 0 else "seg_%03d.ts"
     cmd.extend([
-        "-muxdelay", "0",
-        "-muxpreload", "0",
+        "-avoid_negative_ts", "make_non_negative",
         "-f", "hls",
         "-hls_time", str(cfg.hls_time),
         "-hls_init_time", str(cfg.hls_init_time),

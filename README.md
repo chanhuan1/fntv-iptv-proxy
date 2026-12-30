@@ -21,7 +21,7 @@ flowchart LR
 
 ## 特性
 
-- **极速换台与断流无缝续播** — `-fflags +nobuffer` + `-tune zerolatency` + 基于 `prev_forced_t` 的 1 秒首片关键帧 + `-muxdelay 0`；上游断流重启时自动保持单调递增的 HLS `MEDIA-SEQUENCE` 并注入 `#EXT-X-DISCONTINUITY`，HTTP 源启用 `-reconnect`，避免播放器卡死
+- **极速换台与断流无缝续播** — `-tune zerolatency` + 基于 `prev_forced_t` 的 1 秒首片关键帧 + `-avoid_negative_ts make_non_negative` + 原子写盘与首播双切片保障；上游断流重启时自动保持单调递增的 HLS `MEDIA-SEQUENCE` 并注入 `#EXT-X-DISCONTINUITY`，HTTP 源启用 `-reconnect`，避免播放器卡死
 - **Intel VAAPI 全链路硬解+硬编与 4K 自动降分辨率** — `x86_64` 镜像内置 `intel-media-driver` / `libva-intel-driver`，挂载 `/dev/dri` 即自动启用 VAAPI 硬件解码 + `deinterlace_vaapi` + `scale_vaapi`（4K/10-bit 源默认自动降为 8-bit 1080p NV12）+ `h264_vaapi` 硬编；遇异常源按频道自动三层降级（去硬件反交错 → CPU 解码+GPU 硬编 → `libx264` 软编）
 - **智能编码直通（`auto` / `copy`）** — 支持按频道自动探测（带并发去重与结果缓存），已是 8-bit 逐行 H.264（且不超过分辨率上限）/ 立体声 AAC 的源直接 `-c copy` 近零 CPU 转发
 - **频道自动增强与本地 EPG 代理** — 不修改原 M3U 文件，动态智能分组（4K/央视/卫视/地方/少儿教育/影视特色/轮播）、自动补全缺失台标；内置 `/epg.xml` 本地定时缓存代理（支持 `.xml`/`.xml.gz` 与 gzip 压缩响应），同步优化 `tvg-name` 提升节目单匹配率并消除 HTTPS 混合内容问题
