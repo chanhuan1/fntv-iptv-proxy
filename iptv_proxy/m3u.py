@@ -35,7 +35,7 @@ _QUALITY_SUFFIX_RE = re.compile(
     r"(?:超高清|全高清|蓝光|高清|超清|标清|普清|4K|8K|UHD|FHD|HD|SD|\s)+$",
     re.IGNORECASE,
 )
-_CCTV_RE = re.compile(r"^cctv[-_\s]*(\d+\+?)(.*)$", re.IGNORECASE)
+_CCTV_RE = re.compile(r"^cctv[-_\s]*((?:4|8)k|\d+\+?)(.*)$", re.IGNORECASE)
 _CETV_RE = re.compile(r"^cetv[-_\s]*(\d+)(.*)$", re.IGNORECASE)
 
 _KIDS_EDU_KEYWORDS = (
@@ -185,7 +185,7 @@ def normalize_channel_name(name: str) -> str:
 
     m_cctv = _CCTV_RE.match(cleaned)
     if m_cctv:
-        return f"CCTV{m_cctv.group(1)}"
+        return f"CCTV{m_cctv.group(1).upper()}"
 
     m_cetv = _CETV_RE.match(cleaned)
     if m_cetv:
@@ -304,7 +304,10 @@ def parse_m3u(path: str | Path) -> tuple[list[dict[str, Any]], str | None]:
             if m:
                 extracted = (m.group(1) or m.group(2) or "").strip()
                 if extracted:
-                    source_epg_url = extracted
+                    # Some M3U headers list comma-separated fallback EPG URLs; pick first valid HTTP(S) URL
+                    parts = [p.strip() for p in extracted.split(",") if p.strip()]
+                    http_parts = [p for p in parts if p.lower().startswith(("http://", "https://"))]
+                    source_epg_url = http_parts[0] if http_parts else (parts[0] if parts else None)
             continue
 
         if upper.startswith("#EXTINF:"):

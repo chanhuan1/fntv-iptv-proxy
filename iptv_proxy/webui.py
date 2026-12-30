@@ -9,6 +9,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     channels_count = html.escape(str(status.get("channels", 0)))
     active_count = html.escape(str(status.get("active_streams", 0)))
     hwaccel = html.escape(str(status.get("hwaccel", "software")))
+    merge_checked = " checked" if status.get("epg_optimize_tvg_name", True) else ""
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -168,7 +169,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       <button id="btn-reload">重载 M3U</button>
       <button id="btn-epg">刷新 EPG</button>
       <label class="switch-wrap" title="开启后按 EPG 对齐 tvg-name（飞牛会将高清/标清合并为同一频道的多线路）；关闭则高清与标清独立显示为不同频道。切换后需在飞牛影视刷新直播源生效。">
-        <input type="checkbox" id="chk-merge-lines" checked>
+        <input type="checkbox" id="chk-merge-lines"{merge_checked}>
         <span>合并同名线路</span>
       </label>
       <label class="chk"><input type="checkbox" id="chk-auto" checked> 自动刷新(3s)</label>
@@ -333,6 +334,12 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     history: [],
     logs: [],
     timer: null,
+    refreshing: false,
+    refreshPending: false,
+    groupsSig: "",
+    channelsSig: "",
+    historySig: "",
+    logsSig: "",
   }};
 
   const $ = (id) => document.getElementById(id);
@@ -406,6 +413,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     const map = {{
       "idle timeout": "空闲自动停止",
       "manual stop": "手动停止",
+      "evicted": "并发上限淘汰",
       "evicted or dead": "并发淘汰/退出",
       "dead": "异常退出",
       "shutdown": "服务停止",
@@ -462,7 +470,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       ? "4K/超高分辨率自动限制 ≤" + st.max_height + "p"
       : "保持源分辨率";
 
-    if (typeof st.epg_optimize_tvg_name === "boolean") {{
+    if (typeof st.epg_optimize_tvg_name === "boolean" && !$("chk-merge-lines").disabled) {{
       $("chk-merge-lines").checked = st.epg_optimize_tvg_name;
     }}
     const epg = st.epg || {{}};
@@ -588,7 +596,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
           try {{
             await fetchJson("/api/streams/" + encodeURIComponent(slug) + "/stop", {{ method: "POST" }});
             showToast("已停止 " + (info.name || slug));
-            refreshAll();
+            refreshAll(true);
           }} catch (e) {{
             showToast("停止失败");
             stopBtn.disabled = false;
@@ -606,6 +614,9 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
   function renderHistory() {{
     const list = state.history || [];
     $("history-count").textContent = list.length > 0 ? ("共 " + list.length + " 条") : "";
+    const sig = JSON.stringify(list);
+    if (sig === state.historySig) return;
+    state.historySig = sig;
     const tbody = $("history-body");
     tbody.textContent = "";
     if (list.length === 0) {{
@@ -706,22 +717,30 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       groups.size + " 个分组" + (okCount + failCount > 0 ? " · 测活 可用 " + okCount + " / 失效 " + failCount : "");
 
     const sel = $("ch-group");
-    const curVal = sel.value;
-    sel.textContent = "";
-    const optAll = document.createElement("option");
-    optAll.value = "";
-    optAll.textContent = "全部分组 (" + state.channels.length + ")";
-    sel.appendChild(optAll);
-    for (const [g, cnt] of groups.entries()) {{
-      const o = document.createElement("option");
-      o.value = g;
-      o.textContent = g + " (" + cnt + ")";
-      sel.appendChild(o);
+    const groupsSig = state.channels.length + "|" + [...groups.entries()].map(([g, c]) => g + ":" + c).join("|");
+    if (groupsSig !== state.groupsSig) {{
+      state.groupsSig = groupsSig;
+      const curVal = sel.value;
+      sel.textContent = "";
+      const optAll = document.createElement("option");
+      optAll.value = "";
+      optAll.textContent = "全部分组 (" + state.channels.length + ")";
+      sel.appendChild(optAll);
+      for (const [g, cnt] of groups.entries()) {{
+        const o = document.createElement("option");
+        o.value = g;
+        o.textContent = g + " (" + cnt + ")";
+        sel.appendChild(o);
+      }}
+      if ([...sel.options].some((o) => o.value === curVal)) sel.value = curVal;
     }}
-    if ([...sel.options].some((o) => o.value === curVal)) sel.value = curVal;
 
     const list = getFilteredChannels();
     $("ch-count-label").textContent = "显示 " + list.length + " / " + state.channels.length;
+
+    const channelsSig = JSON.stringify(list);
+    if (channelsSig === state.channelsSig) return;
+    state.channelsSig = channelsSig;
 
     const tbody = $("channels-body");
     tbody.textContent = "";
@@ -813,13 +832,13 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       probeBtn.textContent = "测活";
       probeBtn.onclick = async () => {{
         try {{
-          await fetchJson("/api/probe", {{
+          const r = await fetchJson("/api/probe", {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
             body: JSON.stringify({{ slugs: [ch.slug] }}),
           }});
-          showToast("已开始检测 " + ch.name);
-          setTimeout(refreshAll, 500);
+          showToast(r.already_running ? "已有测活任务进行中，请先停止或等待完成" : ("已开始检测 " + ch.name));
+          setTimeout(() => refreshAll(true), 500);
         }} catch (e) {{
           showToast("启动测活失败");
         }}
@@ -835,12 +854,16 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
 
   function renderLogs() {{
     const q = $("log-filter").value.trim().toLowerCase();
-    const box = $("log-box");
-    const wasBottom = Math.abs(box.scrollHeight - box.clientHeight - box.scrollTop) < 30;
-    box.textContent = "";
     const filtered = q
       ? state.logs.filter((e) => (e.ts + " " + e.level + " " + e.message).toLowerCase().includes(q))
       : state.logs;
+    const sig = JSON.stringify(filtered);
+    if (sig === state.logsSig) return;
+    state.logsSig = sig;
+
+    const box = $("log-box");
+    const wasBottom = Math.abs(box.scrollHeight - box.clientHeight - box.scrollTop) < 30;
+    box.textContent = "";
 
     if (filtered.length === 0) {{
       box.textContent = "暂无匹配的日志";
@@ -859,7 +882,12 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     }}
   }}
 
-  async function refreshAll() {{
+  async function refreshAll(manual) {{
+    if (state.refreshing) {{
+      if (manual) state.refreshPending = true;
+      return;
+    }}
+    state.refreshing = true;
     try {{
       const lvl = $("log-level").value;
       const [st, chResp, histResp, logResp] = await Promise.all([
@@ -877,6 +905,12 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       renderLogs();
     }} catch (e) {{
       // Keep UI responsive if transient error occurs
+    }} finally {{
+      state.refreshing = false;
+      if (state.refreshPending) {{
+        state.refreshPending = false;
+        refreshAll(false);
+      }}
     }}
   }}
 
@@ -885,7 +919,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     try {{
       const r = await fetchJson("/api/reload", {{ method: "POST" }});
       showToast("M3U 已重载：" + r.channels + " 个频道");
-      refreshAll();
+      refreshAll(true);
     }} catch (e) {{ showToast("重载失败"); }}
   }};
   $("btn-epg").onclick = async () => {{
@@ -893,7 +927,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     try {{
       const r = await fetchJson("/api/epg/refresh", {{ method: "POST" }});
       showToast(r.ok ? "EPG 刷新成功" : "EPG 刷新失败");
-      refreshAll();
+      refreshAll(true);
     }} catch (e) {{ showToast("EPG 刷新失败"); }}
     finally {{ $("btn-epg").disabled = false; }}
   }};
@@ -910,7 +944,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       showToast(enabled
         ? "已开启线路合并，请在飞牛影视刷新直播源"
         : "已关闭线路合并（高清/标清独立显示），请在飞牛影视刷新直播源");
-      refreshAll();
+      refreshAll(true);
     }} catch (e) {{
       $("chk-merge-lines").checked = !enabled;
       showToast("切换失败");
@@ -920,58 +954,63 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
   }});
   $("btn-probe-all").onclick = async () => {{
     try {{
-      await fetchJson("/api/probe", {{
+      const r = await fetchJson("/api/probe", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{}}),
       }});
-      showToast("已启动全量低并发测活");
-      refreshAll();
+      showToast(r.already_running ? "已有测活任务进行中" : "已启动全量低并发测活");
+      refreshAll(true);
     }} catch (e) {{ showToast("启动测活失败"); }}
   }};
   $("btn-probe-filtered").onclick = async () => {{
     const slugs = getFilteredChannels().map((c) => c.slug);
     if (!slugs.length) {{ showToast("当前筛选结果为空"); return; }}
     try {{
-      await fetchJson("/api/probe", {{
+      const r = await fetchJson("/api/probe", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{ slugs }}),
       }});
-      showToast("已启动 " + slugs.length + " 个频道测活");
-      refreshAll();
+      showToast(r.already_running ? "已有测活任务进行中" : ("已启动 " + slugs.length + " 个频道测活"));
+      refreshAll(true);
     }} catch (e) {{ showToast("启动测活失败"); }}
   }};
   $("btn-probe-cancel").onclick = async () => {{
     try {{
       await fetchJson("/api/probe/cancel", {{ method: "POST" }});
       showToast("正在取消测活");
-      refreshAll();
+      refreshAll(true);
     }} catch (e) {{ showToast("取消失败"); }}
   }};
   $("btn-clear-history").onclick = async () => {{
     try {{
       await fetchJson("/api/history/clear", {{ method: "POST" }});
       showToast("已清空观看记录");
-      refreshAll();
+      refreshAll(true);
     }} catch (e) {{ showToast("清空失败"); }}
   }};
 
   $("ch-search").addEventListener("input", renderChannels);
   $("ch-group").addEventListener("change", renderChannels);
   $("ch-probe-filter").addEventListener("change", renderChannels);
-  $("log-level").addEventListener("change", refreshAll);
+  $("log-level").addEventListener("change", () => refreshAll(true));
   $("log-filter").addEventListener("input", renderLogs);
 
   function schedule() {{
     clearInterval(state.timer);
     if ($("chk-auto").checked) {{
-      state.timer = setInterval(refreshAll, 3000);
+      state.timer = setInterval(() => {{
+        if (!document.hidden) refreshAll(false);
+      }}, 3000);
     }}
   }}
   $("chk-auto").addEventListener("change", schedule);
+  document.addEventListener("visibilitychange", () => {{
+    if (!document.hidden && $("chk-auto").checked) refreshAll(false);
+  }});
 
-  refreshAll();
+  refreshAll(false);
   schedule();
 }})();
 </script>

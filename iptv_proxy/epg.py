@@ -14,8 +14,25 @@ from .m3u import channel_match_key
 
 log = logging.getLogger("iptv")
 
-_MAX_EPG_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
+_MAX_EPG_BYTES = 64 * 1024 * 1024  # 64 MiB compressed safety cap
+_MAX_DECOMPRESSED_EPG_BYTES = 128 * 1024 * 1024  # 128 MiB XML safety cap
 _EPG_FETCH_TIMEOUT = 20.0
+
+
+def _gunzip_bounded(data: bytes, max_bytes: int) -> bytes:
+    """Decompress gzipped bytes with an upper size limit to protect NAS memory."""
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gz:
+        while True:
+            chunk = gz.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Decompressed EPG payload exceeds {max_bytes} bytes limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _index_epg_channels(xml_bytes: bytes) -> dict[str, tuple[str, str | None]]:
@@ -145,7 +162,6 @@ class EPGCache:
                             raise ValueError(f"EPG payload exceeds {_MAX_EPG_BYTES} bytes limit")
                         chunks.append(chunk)
                     raw_bytes = b"".join(chunks)
-                    content_encoding = (resp.headers.get("Content-Encoding") or "").lower()
             except Exception as exc:
                 msg = f"Failed to fetch EPG from {target_url}: {exc}"
                 log.warning("%s", msg)
@@ -154,15 +170,16 @@ class EPGCache:
                 return False
 
             try:
-                is_gzipped = raw_bytes[:2] == b"\x1f\x8b" or "gzip" in content_encoding
-                if is_gzipped:
-                    xml_bytes = gzip.decompress(raw_bytes)
+                # Rely on RFC 1952 gzip magic bytes instead of Content-Encoding alone,
+                # so plain XML served with a stale/incorrect Content-Encoding header still succeeds.
+                if raw_bytes[:2] == b"\x1f\x8b":
+                    xml_bytes = _gunzip_bounded(raw_bytes, _MAX_DECOMPRESSED_EPG_BYTES)
                     gz_bytes = raw_bytes
                 else:
                     xml_bytes = raw_bytes
                     gz_bytes = gzip.compress(xml_bytes, compresslevel=5)
 
-                if b"<tv" not in xml_bytes[:4096].lower():
+                if b"<tv" not in xml_bytes[:16384].lower():
                     raise ValueError("Response does not appear to be valid XMLTV (<tv> tag missing)")
 
                 ch_index = _index_epg_channels(xml_bytes)

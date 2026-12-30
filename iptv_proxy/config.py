@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 import os
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 log = logging.getLogger("iptv")
 
@@ -48,6 +50,9 @@ def env_float(name: str, default: float, *, min_value: float | None = None) -> f
         val = float(raw.strip())
     except ValueError:
         log.warning("Invalid float for %s=%r; using default %s", name, raw, default)
+        return default
+    if not math.isfinite(val):
+        log.warning("Non-finite float for %s=%r; using default %s", name, raw, default)
         return default
     if min_value is not None and val < min_value:
         log.warning("%s=%s below minimum %s; clamping to %s", name, val, min_value, min_value)
@@ -140,6 +145,14 @@ class Config:
 
         hls_dir = Path(env_str("HLS_DIR", "/tmp/hls") or "/tmp/hls")
         public_base = env_str("PUBLIC_BASE_URL", "").rstrip("/")
+        if public_base:
+            parsed_pub = urlsplit(public_base)
+            if parsed_pub.scheme.lower() not in {"http", "https"} or not parsed_pub.netloc:
+                log.warning(
+                    "Invalid PUBLIC_BASE_URL=%r (expected http(s)://host[:port]); ignoring",
+                    public_base,
+                )
+                public_base = ""
         preset = env_str("FFMPEG_PRESET", "superfast") or "superfast"
         audio_bitrate = env_str("FFMPEG_AUDIO_BITRATE", "128k") or "128k"
         analyzeduration = env_str("FFMPEG_ANALYZEDURATION", "500000") or "500000"

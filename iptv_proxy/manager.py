@@ -154,6 +154,10 @@ class _StreamSession:
     clients: dict[str, float] = field(default_factory=dict)
     seen_clients: list[str] = field(default_factory=list)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=20))
+    stderr_lock: threading.Lock = field(default_factory=threading.Lock)
+    fallback_started: bool = False
+    fallback_done: threading.Event = field(default_factory=threading.Event)
+    fallback_session: _StreamSession | None = None
 
     @property
     def label(self) -> str:
@@ -167,14 +171,23 @@ class _StreamSession:
         return f"seg_{num}.ts".encode("ascii")
 
 
-def _drain_stderr(label: str, stream: Any, tail: deque[str] | None = None) -> None:
+def _drain_stderr(
+    label: str,
+    stream: Any,
+    tail: deque[str] | None = None,
+    lock: threading.Lock | None = None,
+) -> None:
     try:
         for raw_line in iter(stream.readline, b""):
             text = raw_line.decode("utf-8", errors="replace").strip()
             if text:
                 clipped = mask_url_secrets(text)[:500]
                 if tail is not None:
-                    tail.append(clipped)
+                    if lock is not None:
+                        with lock:
+                            tail.append(clipped)
+                    else:
+                        tail.append(clipped)
                 log.warning("[ffmpeg:%s] %s", label, clipped)
     except Exception:
         pass
@@ -247,7 +260,7 @@ def _compute_hls_bitrate_kbps(out_dir: Path, content: bytes) -> float | None:
             seg_name = m.group(2).decode("ascii", errors="ignore").strip()
         except ValueError:
             continue
-        if dur <= 0 or not seg_name or "/" in seg_name or "\\" in seg_name:
+        if dur <= 0 or not seg_name or seg_name in {".", ".."} or "/" in seg_name or "\\" in seg_name:
             continue
         try:
             sz = os.path.getsize(out_dir / seg_name)
@@ -277,12 +290,12 @@ def rewrite_playlist_for_continuity(content: bytes, session: _StreamSession) -> 
     if session.discontinuity_seq <= 0:
         return content, next_seq
 
+    lines = content.splitlines()
     first_seg = session.first_seg_name
-    has_first_seg = first_seg in content
+    has_first_seg = first_seg in {ln.strip() for ln in lines}
     dseq_val = session.discontinuity_seq - 1 if has_first_seg else session.discontinuity_seq
     dseq_header = f"#EXT-X-DISCONTINUITY-SEQUENCE:{dseq_val}".encode("ascii")
 
-    lines = content.splitlines()
     out_lines: list[bytes] = []
     inserted_dseq = False
     inserted_disc = False
@@ -489,6 +502,11 @@ class ProxyManager:
             return f"{base_url}/epg.xml"
         return upstream
 
+    @property
+    def epg_optimize_tvg_name(self) -> bool:
+        with self._lock:
+            return self._epg_optimize_tvg_name
+
     def set_epg_optimize_tvg_name(self, enabled: bool) -> bool:
         """Toggle EPG tvg-name normalization (channel line merging in fnTV) at runtime."""
         val = bool(enabled)
@@ -681,6 +699,7 @@ class ProxyManager:
         session_gen: int,
         start_number: int = 0,
         stderr_tail: deque[str] | None = None,
+        stderr_lock: threading.Lock | None = None,
     ) -> subprocess.Popen[bytes]:
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = build_ffmpeg_cmd(
@@ -703,7 +722,7 @@ class ProxyManager:
         if proc.stderr is not None:
             threading.Thread(
                 target=_drain_stderr,
-                args=(label, proc.stderr, stderr_tail),
+                args=(label, proc.stderr, stderr_tail, stderr_lock),
                 daemon=True,
                 name=f"ffmpeg-stderr-{session_gen}",
             ).start()
@@ -765,13 +784,20 @@ class ProxyManager:
         with self._lock:
             self._history.clear()
 
-    def _terminate_session(self, session: _StreamSession, *, reason: str = "stopped") -> None:
+    def _terminate_session(
+        self,
+        session: _StreamSession,
+        *,
+        reason: str = "stopped",
+        record_history: bool = True,
+    ) -> None:
         with self._lock:
             if session.cleaned:
                 return
             session.cleaned = True
 
-        self._record_history(session, reason)
+        if record_history:
+            self._record_history(session, reason)
         proc = session.proc
         if proc.poll() is None:
             log.info("Stopping ffmpeg for %s (%s)", session.label, reason)
@@ -817,6 +843,9 @@ class ProxyManager:
     def _touch_client_locked(session: _StreamSession, client_ip: str, now: float) -> None:
         if not client_ip:
             return
+        if client_ip not in session.clients and len(session.clients) >= 200:
+            oldest_ip = min(session.clients, key=lambda ip: session.clients[ip])
+            session.clients.pop(oldest_ip, None)
         session.clients[client_ip] = now
         if client_ip not in session.seen_clients and len(session.seen_clients) < 20:
             session.seen_clients.append(client_ip)
@@ -827,18 +856,20 @@ class ProxyManager:
         *,
         force_software: bool = False,
         backend_override: str | None = None,
+        is_fallback: bool = False,
         client_ip: str = "",
     ) -> tuple[_StreamSession | None, int | None]:
         """Ensure an active FFmpeg session for slug. Returns (session, error_status)."""
         now = time.monotonic()
-        to_terminate: list[_StreamSession] = []
+        dead_to_terminate: list[_StreamSession] = []
+        evicted_to_terminate: list[_StreamSession] = []
         early_result: tuple[_StreamSession | None, int | None] | None = None
         url: str | None = None
         bypass_cooldown = force_software or (backend_override is not None)
 
         # Fast path: reuse live session or reject unknown/cooling-down slug without probing
         with self._lock:
-            to_terminate.extend(self._reap_dead_locked())
+            dead_to_terminate.extend(self._reap_dead_locked())
 
             url = self._rtsp.get(slug)
             if url is None:
@@ -852,9 +883,9 @@ class ProxyManager:
                 elif not bypass_cooldown and self._fail_until.get(slug, 0.0) > now:
                     early_result = (None, 502)
 
-        for old in to_terminate:
+        for old in dead_to_terminate:
             self._terminate_session(old, reason="dead")
-        to_terminate.clear()
+        dead_to_terminate.clear()
 
         if early_result is not None:
             return early_result
@@ -872,7 +903,7 @@ class ProxyManager:
         now = time.monotonic()
 
         with self._lock:
-            to_terminate.extend(self._reap_dead_locked())
+            dead_to_terminate.extend(self._reap_dead_locked())
             current_url = self._rtsp.get(slug)
             if current_url is None:
                 error_status = 404
@@ -887,26 +918,30 @@ class ProxyManager:
                 else:
                     if existing is not None:
                         self._procs.pop(slug, None)
-                        to_terminate.append(existing)
+                        dead_to_terminate.append(existing)
 
                     if not bypass_cooldown and self._fail_until.get(slug, 0.0) > now:
                         error_status = 502
                     else:
                         while len(self._procs) >= self.cfg.max_concurrent:
                             oldest_slug = min(self._procs, key=lambda s: self._procs[s].last_access)
-                            to_terminate.append(self._procs.pop(oldest_slug))
+                            evicted_to_terminate.append(self._procs.pop(oldest_slug))
 
                         self._gen += 1
                         session_gen = self._gen
                         start_number = self._next_media_seq.get(slug, 0)
                         if start_number > 0:
-                            dseq = self._discontinuity_seq.get(slug, 0) + 1
-                            self._discontinuity_seq[slug] = dseq
+                            dseq = (
+                                self._discontinuity_seq.get(slug, 0)
+                                if is_fallback
+                                else self._discontinuity_seq.get(slug, 0) + 1
+                            )
                         else:
                             dseq = 0
 
                         out_dir = self.cfg.hls_dir / f"{slug}_{session_gen}"
                         stderr_tail: deque[str] = deque(maxlen=20)
+                        stderr_lock = threading.Lock()
                         label = _channel_label(slug, ch_name)
                         log.info(
                             "Starting ffmpeg for %s (video=%s, audio=%s%s%s)",
@@ -926,6 +961,7 @@ class ProxyManager:
                                 session_gen=session_gen,
                                 start_number=start_number,
                                 stderr_tail=stderr_tail,
+                                stderr_lock=stderr_lock,
                             )
                         except OSError as exc:
                             log.error("Failed to launch ffmpeg for %s: %s", label, exc)
@@ -934,6 +970,8 @@ class ProxyManager:
                                 self._fail_until[slug] = now + self.cfg.dead_source_cooldown
                             error_status = 502
                         else:
+                            if start_number > 0 and not is_fallback:
+                                self._discontinuity_seq[slug] = dseq
                             session = _StreamSession(
                                 slug=slug,
                                 name=ch_name,
@@ -948,6 +986,7 @@ class ProxyManager:
                                 video_backend=video_backend,
                                 copy_audio=copy_audio,
                                 stderr_tail=stderr_tail,
+                                stderr_lock=stderr_lock,
                             )
                             self._touch_client_locked(session, client_ip, now)
                             stdout_stream = getattr(proc, "stdout", None)
@@ -960,8 +999,10 @@ class ProxyManager:
                                 ).start()
                             self._procs[slug] = session
 
-        for old in to_terminate:
-            self._terminate_session(old, reason="evicted or dead")
+        for old in dead_to_terminate:
+            self._terminate_session(old, reason="dead")
+        for old in evicted_to_terminate:
+            self._terminate_session(old, reason="evicted")
 
         return session, error_status
 
@@ -986,7 +1027,13 @@ class ProxyManager:
             return "software"
         return None
 
-    def _serve_playlist_bytes(self, session: _StreamSession, raw_content: bytes) -> bytes:
+    def _serve_playlist_bytes(
+        self,
+        session: _StreamSession,
+        raw_content: bytes,
+        *,
+        count_bytes: bool = True,
+    ) -> bytes:
         rewritten, next_seq = rewrite_playlist_for_continuity(raw_content, session)
         br = _compute_hls_bitrate_kbps(session.out_dir, raw_content)
         with self._lock:
@@ -996,10 +1043,16 @@ class ProxyManager:
                 session.last_access = time.monotonic()
             if next_seq > self._next_media_seq.get(session.slug, 0):
                 self._next_media_seq[session.slug] = next_seq
-        self.bandwidth.record(len(rewritten))
+        if count_bytes:
+            self.bandwidth.record(len(rewritten))
         return rewritten
 
-    def wait_for_playlist(self, session: _StreamSession) -> tuple[bytes | None, int]:
+    def wait_for_playlist(
+        self,
+        session: _StreamSession,
+        *,
+        count_bytes: bool = True,
+    ) -> tuple[bytes | None, int]:
         """Wait until the session produces a non-empty HLS playlist or fails.
 
         Supports transparent multi-tier VAAPI fallback within the same request:
@@ -1014,12 +1067,12 @@ class ProxyManager:
             except OSError:
                 content = b""
             if b"#EXTINF:" in content and b".ts" in content:
-                return self._serve_playlist_bytes(session, content), 200
+                return self._serve_playlist_bytes(session, content, count_bytes=count_bytes), 200
 
         deadline = time.monotonic() + self.cfg.wait_playlist_timeout
 
         min_segments = max(1, self.cfg.hls_ready_segments)
-        min_duration = 1.5 if min_segments >= 2 else 0.0
+        min_duration = min(1.5, self.cfg.hls_time * 0.75) if min_segments >= 2 else 0.0
 
         while True:
             if self._stopping:
@@ -1033,25 +1086,48 @@ class ProxyManager:
             if b".ts" in content:
                 seg_count, total_dur = _playlist_stats(content)
                 if seg_count >= min_segments and total_dur >= min_duration:
-                    session.ready = True
-                    elapsed = max(0.0, time.monotonic() - session.started_at)
-                    log.info(
-                        "Playlist ready for %s in %.2fs (%d segments, %.1fs)",
-                        session.label,
-                        elapsed,
-                        seg_count,
-                        total_dur,
-                    )
-                    return self._serve_playlist_bytes(session, content), 200
+                    just_ready = False
+                    with self._lock:
+                        if not session.ready:
+                            session.ready = True
+                            just_ready = True
+                    if just_ready:
+                        elapsed = max(0.0, time.monotonic() - session.started_at)
+                        log.info(
+                            "Playlist ready for %s in %.2fs (%d segments, %.1fs)",
+                            session.label,
+                            elapsed,
+                            seg_count,
+                            total_dur,
+                        )
+                    return self._serve_playlist_bytes(session, content, count_bytes=count_bytes), 200
 
             rc = session.proc.poll()
             if rc is not None:
                 if session.video_backend in {"vaapi_full", "vaapi_nodeint", "vaapi"}:
                     # Give stderr reader a brief moment to capture the error line
                     time.sleep(0.02)
-                    stderr_text = "\n".join(session.stderr_tail).lower()
+                    with session.stderr_lock:
+                        stderr_text = "\n".join(session.stderr_tail).lower()
                     next_backend = self._next_vaapi_fallback(session, stderr_text)
                     if next_backend is not None:
+                        is_fallback_owner = False
+                        with self._lock:
+                            if not session.fallback_started:
+                                session.fallback_started = True
+                                is_fallback_owner = True
+                                if next_backend == "software" and stderr_text:
+                                    self._vaapi_disabled = True
+                                if self._procs.get(session.slug) is session:
+                                    self._procs.pop(session.slug, None)
+
+                        if not is_fallback_owner:
+                            session.fallback_done.wait(timeout=self.cfg.wait_playlist_timeout)
+                            fb_other = session.fallback_session
+                            if fb_other is not None:
+                                return self.wait_for_playlist(fb_other, count_bytes=count_bytes)
+                            return None, 502
+
                         log.warning(
                             "VAAPI (%s) ffmpeg failed for %s (rc=%s); retrying with %s",
                             session.video_backend,
@@ -1059,21 +1135,28 @@ class ProxyManager:
                             rc,
                             next_backend,
                         )
-                        with self._lock:
-                            if next_backend == "software" and stderr_text:
-                                self._vaapi_disabled = True
-                            if self._procs.get(session.slug) is session:
-                                self._procs.pop(session.slug, None)
-                        self._terminate_session(session, reason=f"{session.video_backend} fallback")
-                        fb_session, fb_err = self.ensure_stream(
-                            session.slug,
-                            force_software=(next_backend == "software"),
-                            backend_override=next_backend,
-                            client_ip=session.seen_clients[0] if session.seen_clients else "",
-                        )
+                        fb_session: _StreamSession | None = None
+                        fb_err: int | None = None
+                        try:
+                            self._terminate_session(
+                                session,
+                                reason=f"{session.video_backend} fallback",
+                                record_history=False,
+                            )
+                            fb_session, fb_err = self.ensure_stream(
+                                session.slug,
+                                force_software=(next_backend == "software"),
+                                backend_override=next_backend,
+                                is_fallback=True,
+                                client_ip=session.seen_clients[0] if session.seen_clients else "",
+                            )
+                            session.fallback_session = fb_session
+                        finally:
+                            session.fallback_done.set()
+
                         if fb_err is not None or fb_session is None:
                             return None, fb_err or 502
-                        fb_content, fb_status = self.wait_for_playlist(fb_session)
+                        fb_content, fb_status = self.wait_for_playlist(fb_session, count_bytes=count_bytes)
                         if fb_status == 200:
                             with self._lock:
                                 if next_backend == "software":
@@ -1088,7 +1171,14 @@ class ProxyManager:
 
             with self._lock:
                 still_active = self._procs.get(session.slug) is session
+                fb_in_progress = session.fallback_started
             if not still_active:
+                if fb_in_progress:
+                    session.fallback_done.wait(timeout=self.cfg.wait_playlist_timeout)
+                    fb_other = session.fallback_session
+                    if fb_other is not None:
+                        return self.wait_for_playlist(fb_other, count_bytes=count_bytes)
+                    return None, 502
                 return None, 503
 
             if time.monotonic() >= deadline:
@@ -1114,7 +1204,14 @@ class ProxyManager:
         if detached or session.out_dir.exists():
             self._terminate_session(session, reason="startup failed or timed out")
 
-    def open_segment(self, slug: str, filename: str, *, client_ip: str = "") -> tuple[BinaryIO, int] | None:
+    def open_segment(
+        self,
+        slug: str,
+        filename: str,
+        *,
+        client_ip: str = "",
+        count_bytes: bool = True,
+    ) -> tuple[BinaryIO, int] | None:
         """Open a TS segment for zero-copy streaming without spawning a new ffmpeg."""
         now = time.monotonic()
         with self._lock:
@@ -1131,15 +1228,16 @@ class ProxyManager:
         try:
             fh = open(seg_path, "rb")
             size = os.fstat(fh.fileno()).st_size
-            should_log = False
-            with self._lock:
-                session.bytes_served += size
-                if not session.first_seg_logged:
-                    session.first_seg_logged = True
-                    should_log = True
-            self.bandwidth.record(size)
-            if should_log:
-                log.info("First segment served for %s: %s (%.1f KB)", session.label, filename, size / 1024.0)
+            if count_bytes:
+                should_log = False
+                with self._lock:
+                    session.bytes_served += size
+                    if not session.first_seg_logged:
+                        session.first_seg_logged = True
+                        should_log = True
+                self.bandwidth.record(size)
+                if should_log:
+                    log.info("First segment served for %s: %s (%.1f KB)", session.label, filename, size / 1024.0)
             return fh, size
         except OSError:
             if fh is not None:
@@ -1157,18 +1255,25 @@ class ProxyManager:
 
     def cleanup_idle(self) -> None:
         now = time.monotonic()
-        to_terminate: list[_StreamSession] = []
+        client_window = min(max(self.cfg.idle_timeout, 15.0), 30.0)
+        dead_to_terminate: list[_StreamSession] = []
+        idle_to_terminate: list[_StreamSession] = []
         with self._lock:
-            to_terminate.extend(self._reap_dead_locked())
+            dead_to_terminate.extend(self._reap_dead_locked())
             for slug in list(self._procs):
                 session = self._procs[slug]
                 if now - session.last_access > self.cfg.idle_timeout:
-                    to_terminate.append(self._procs.pop(slug))
+                    idle_to_terminate.append(self._procs.pop(slug))
+                else:
+                    for ip in [k for k, ts in session.clients.items() if (now - ts) > client_window]:
+                        session.clients.pop(ip, None)
             for slug in list(self._fail_until):
                 if self._fail_until[slug] <= now:
                     self._fail_until.pop(slug, None)
 
-        for session in to_terminate:
+        for session in dead_to_terminate:
+            self._terminate_session(session, reason="dead")
+        for session in idle_to_terminate:
             self._terminate_session(session, reason="idle timeout")
 
     def start_probe_job(self, slugs: list[str] | None = None) -> dict[str, Any]:
@@ -1220,6 +1325,8 @@ class ProxyManager:
                         futures = [pool.submit(_probe_one, item) for item in targets]
                         for fut in futures:
                             if self._probe_cancel_event.is_set() or self._stop_event.is_set():
+                                for pending_fut in futures:
+                                    pending_fut.cancel()
                                 break
                             try:
                                 fut.result()
@@ -1247,7 +1354,8 @@ class ProxyManager:
     def cancel_probe_job(self) -> dict[str, Any]:
         self._probe_cancel_event.set()
         with self._probe_job_lock:
-            self._probe_job["cancelled"] = True
+            if self._probe_job["running"]:
+                self._probe_job["cancelled"] = True
             return dict(self._probe_job)
 
     def probe_status(self) -> dict[str, Any]:
@@ -1271,12 +1379,15 @@ class ProxyManager:
             self._terminate_session(session, reason="dead")
 
         live_pids: list[int] = []
+        ff_rss_total = 0.0
         streams_info: dict[str, Any] = {}
         for slug, s in sessions_snapshot:
             pid = getattr(s.proc, "pid", 0) or 0
             if pid > 0:
                 live_pids.append(pid)
             pid_stats = self.metrics.sample_pid(pid)
+            if pid_stats["mem_mb"] is not None:
+                ff_rss_total += pid_stats["mem_mb"]
 
             # Refresh real HLS bitrate from disk if playlist exists
             if s.ready:
@@ -1301,12 +1412,16 @@ class ProxyManager:
                 group = meta.get("group-title", "")
 
             with self._lock:
+                for stale_ip in [ip for ip, ts in s.clients.items() if (now - ts) > client_window]:
+                    s.clients.pop(stale_ip, None)
                 active_clients = [
                     {"ip": ip, "idle_s": round(max(0.0, now - ts), 1)}
                     for ip, ts in sorted(s.clients.items(), key=lambda kv: kv[1], reverse=True)
-                    if (now - ts) <= client_window
                 ]
                 bytes_mb = round(s.bytes_served / (1024.0 * 1024.0), 2)
+
+            with s.stderr_lock:
+                stderr_recent = list(s.stderr_tail)[-5:]
 
             streams_info[slug] = {
                 "name": s.name,
@@ -1324,7 +1439,7 @@ class ProxyManager:
                 "mem_mb": pid_stats["mem_mb"],
                 "bytes_served_mb": bytes_mb,
                 "clients": active_clients,
-                "stderr_tail": list(s.stderr_tail)[-5:],
+                "stderr_tail": stderr_recent,
             }
 
         self.metrics.prune_pids(set(live_pids))
@@ -1332,6 +1447,7 @@ class ProxyManager:
             hls_dir=self.cfg.hls_dir,
             ffmpeg_pids=live_pids,
             bandwidth=self.bandwidth,
+            ffmpeg_mem_mb=round(ff_rss_total, 1),
         )
         return {
             "status": "ok",

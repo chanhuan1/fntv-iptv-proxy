@@ -222,6 +222,7 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
 
         mgr.reload_if_changed(force=is_playlist)
         client_ip = get_client_ip()
+        is_head = request.method == "HEAD"
 
         if is_playlist:
             session, err = mgr.ensure_stream(slug, client_ip=client_ip)
@@ -232,7 +233,7 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
                     mimetype="text/plain",
                     headers=_no_cache_headers(),
                 )
-            content, status = mgr.wait_for_playlist(session)
+            content, status = mgr.wait_for_playlist(session, count_bytes=not is_head)
             if status != 200 or content is None:
                 return Response(
                     f"Stream unavailable ({status})\n",
@@ -247,11 +248,24 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
                 headers=_no_cache_headers(),
             )
 
-        opened = mgr.open_segment(slug, filename, client_ip=client_ip)
+        opened = mgr.open_segment(slug, filename, client_ip=client_ip, count_bytes=not is_head)
         if opened is None:
             log.warning("Segment not found for %s: %s", slug, filename)
             abort(404)
         fh, size = opened
+        if is_head:
+            fh.close()
+            return Response(
+                (),
+                status=200,
+                mimetype="video/mp2t",
+                direct_passthrough=True,
+                headers={
+                    "Content-Length": str(size),
+                    "Cache-Control": "public, max-age=30, immutable",
+                    "Access-Control-Allow-Origin": "*",
+                },
+            )
         return _stream_file_response(fh, size)
 
     @flask_app.route("/iptv.m3u")
@@ -346,8 +360,13 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
     def api_settings() -> Response:
         payload = request.get_json(silent=True) or {}
         if "epg_optimize_tvg_name" in payload:
-            mgr.set_epg_optimize_tvg_name(bool(payload["epg_optimize_tvg_name"]))
-        return jsonify({"ok": True, "epg_optimize_tvg_name": mgr._epg_optimize_tvg_name})
+            raw_val = payload["epg_optimize_tvg_name"]
+            if isinstance(raw_val, str):
+                parsed_val = raw_val.strip().lower() in {"1", "true", "yes", "on"}
+            else:
+                parsed_val = bool(raw_val)
+            mgr.set_epg_optimize_tvg_name(parsed_val)
+        return jsonify({"ok": True, "epg_optimize_tvg_name": mgr.epg_optimize_tvg_name})
 
     @flask_app.route("/api/probe", methods=["POST"])
     def api_probe() -> Response:

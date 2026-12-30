@@ -183,18 +183,28 @@ class SystemMetricsCollector:
         self._last_sys_cpu_pct: float | None = None
         self._prev_pid_ticks: dict[int, tuple[float, int]] = {}
         self._last_pid_cpu: dict[int, float] = {}
+        # Prime baseline CPU tick counters so the very first status poll reports real CPU%
+        self._sample_system_cpu()
+
+    @staticmethod
+    def sample_pid_rss_mb(pid: int) -> float | None:
+        """Return VmRSS in MiB for a process ID without mutating CPU tick history."""
+        if pid <= 0:
+            return None
+        status_txt = _read_text(f"/proc/{pid}/status")
+        if status_txt is None:
+            return None
+        rss_kb = _parse_pid_rss_kb(status_txt)
+        if rss_kb is None:
+            return None
+        return round(rss_kb / 1024.0, 1)
 
     def sample_pid(self, pid: int) -> dict[str, float | None]:
         """Return {'cpu_pct': float|None, 'mem_mb': float|None} for a process ID."""
         if pid <= 0:
             return {"cpu_pct": None, "mem_mb": None}
 
-        mem_mb: float | None = None
-        status_txt = _read_text(f"/proc/{pid}/status")
-        if status_txt is not None:
-            rss_kb = _parse_pid_rss_kb(status_txt)
-            if rss_kb is not None:
-                mem_mb = round(rss_kb / 1024.0, 1)
+        mem_mb = self.sample_pid_rss_mb(pid)
 
         cpu_pct: float | None = None
         stat_txt = _read_text(f"/proc/{pid}/stat")
@@ -253,6 +263,7 @@ class SystemMetricsCollector:
         hls_dir: Path,
         ffmpeg_pids: list[int],
         bandwidth: BandwidthMeter,
+        ffmpeg_mem_mb: float | None = None,
     ) -> dict[str, Any]:
         sys_cpu = self._sample_system_cpu()
 
@@ -267,13 +278,16 @@ class SystemMetricsCollector:
         elif host_mem is not None:
             mem_used_mb, mem_total_mb = host_mem
 
-        # Proxy own RSS + ffmpeg children RSS
-        own = self.sample_pid(os.getpid())
-        ff_mem_vals = [self.sample_pid(p)["mem_mb"] for p in ffmpeg_pids]
-        ff_rss_total = round(sum(v for v in ff_mem_vals if v is not None), 1)
+        # Proxy own RSS + ffmpeg children RSS (reuse pre-sampled ffmpeg RSS when provided)
+        own_rss = self.sample_pid_rss_mb(os.getpid())
+        if ffmpeg_mem_mb is not None:
+            ff_rss_total = round(max(0.0, ffmpeg_mem_mb), 1)
+        else:
+            ff_mem_vals = [self.sample_pid_rss_mb(p) for p in ffmpeg_pids]
+            ff_rss_total = round(sum(v for v in ff_mem_vals if v is not None), 1)
         proc_rss_mb: float | None = None
-        if own["mem_mb"] is not None:
-            proc_rss_mb = round(own["mem_mb"] + ff_rss_total, 1)
+        if own_rss is not None:
+            proc_rss_mb = round(own_rss + ff_rss_total, 1)
 
         # HLS tmpfs usage
         hls_used_mb = round(_dir_size_bytes(hls_dir) / (1024.0 * 1024.0), 1) if hls_dir.exists() else 0.0

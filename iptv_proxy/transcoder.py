@@ -15,11 +15,16 @@ _SECRET_QUERY_RE = re.compile(
     r"([?&](?:authinfo|auth|token|access_token|password|passwd|pwd|secret|key|sign)=)([^&\s'\"]+)",
     re.IGNORECASE,
 )
+_INLINE_AUTH_RE = re.compile(
+    r"((?:rtsps?|https?|rtp|udp)://[^/\s:@'\"]+:)([^/\s@'\"]+)(@)",
+    re.IGNORECASE,
+)
 
 
 def mask_url_secrets(text: str) -> str:
-    """Mask sensitive query parameter values in URLs/log lines."""
-    return _SECRET_QUERY_RE.sub(r"\1***", text)
+    """Mask sensitive query parameters and inline basic-auth passwords in URLs/log lines."""
+    masked = _SECRET_QUERY_RE.sub(r"\1***", text)
+    return _INLINE_AUTH_RE.sub(r"\1***\3", masked)
 
 
 def _keyframe_expr(hls_init_time: int, hls_time: int) -> str:

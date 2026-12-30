@@ -982,6 +982,15 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
                     self.assertIn("immutable", resp.headers["Cache-Control"])
                     self.assertEqual(resp.read(), ts_payload)
 
+                head_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/{self.slugs[0]}/seg_1_000.ts",
+                    method="HEAD",
+                )
+                with urllib.request.urlopen(head_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers["Content-Length"], str(len(ts_payload)))
+                    self.assertEqual(resp.read(), b"")
+
             # Raw HTTP path-traversal probes must never 500
             for raw_path in (f"/{self.slugs[0]}/..", f"/{self.slugs[0]}/.", f"/{self.slugs[0]}/..%2fapp.py"):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
@@ -1423,6 +1432,219 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
             # Clearing history works
             self.assertTrue(self.client.post("/api/history/clear").get_json()["ok"])
             self.assertEqual(self.client.get("/api/history").get_json()["entries"], [])
+
+    def test_config_rejects_non_finite_float_and_invalid_public_base_url(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "IDLE_TIMEOUT": "nan",
+                "WAIT_PLAYLIST_TIMEOUT": "inf",
+                "PUBLIC_BASE_URL": "iptv.example.com:8000",
+            },
+            clear=True,
+        ):
+            cfg = proxy_app.Config.from_env()
+        self.assertEqual(cfg.idle_timeout, 30.0)
+        self.assertEqual(cfg.wait_playlist_timeout, 12.0)
+        self.assertEqual(cfg.public_base_url, "")
+
+        with mock.patch.dict(os.environ, {"PUBLIC_BASE_URL": "javascript:alert(1)"}, clear=True):
+            cfg2 = proxy_app.Config.from_env()
+        self.assertEqual(cfg2.public_base_url, "")
+
+    def test_cctv_4k_8k_normalization_multi_epg_url_and_inline_secret_masking(self) -> None:
+        self.assertEqual(proxy_app.normalize_channel_name("CCTV-4K"), "CCTV4K")
+        self.assertEqual(proxy_app.normalize_channel_name("CCTV-4K超高清"), "CCTV4K")
+        self.assertEqual(proxy_app.normalize_channel_name("CCTV8K超高清"), "CCTV8K")
+        self.assertEqual(proxy_app.normalize_channel_name("CCTV-4高清"), "CCTV4")
+
+        multi_epg_m3u = self.root / "multi_epg.m3u"
+        multi_epg_m3u.write_text(
+            '#EXTM3U x-tvg-url="http://epg1.example/e.xml, https://epg2.example/e.xml"\n'
+            "#EXTINF:-1,CCTV-4K超高清\nrtsp://10.0.0.1/4k\n",
+            encoding="utf-8",
+        )
+        chs, epg_url = proxy_app.parse_m3u(multi_epg_m3u)
+        self.assertEqual(epg_url, "http://epg1.example/e.xml")
+        self.assertEqual(len(chs), 1)
+
+        masked = proxy_app.mask_url_secrets("rtsp://admin:superpass@10.0.0.1:554/live?AuthInfo=tok123&u=1")
+        self.assertNotIn("superpass", masked)
+        self.assertNotIn("tok123", masked)
+        self.assertIn("rtsp://admin:***@10.0.0.1:554/live?AuthInfo=***&u=1", masked)
+
+    def test_head_requests_do_not_inflate_bandwidth_or_bytes_served(self) -> None:
+        seg_payload = b"X" * 300_000
+        with mock.patch(
+            "app.subprocess.Popen",
+            side_effect=lambda cmd, **_kw: FakePopen(
+                cmd,
+                create_playlist=True,
+                segments={"seg_1_000.ts": seg_payload, "seg_1_001.ts": b"Y" * 1000},
+            ),
+        ):
+            r_get_pl = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r_get_pl.status_code, 200)
+            bw_after_pl = self.mgr.bandwidth.snapshot()["total_sent_mb"]
+
+            r_head_seg = self.client.head(f"/{self.slugs[0]}/seg_1_000.ts")
+            self.assertEqual(r_head_seg.status_code, 200)
+            self.assertEqual(r_head_seg.headers["Content-Length"], str(len(seg_payload)))
+            self.assertEqual(r_head_seg.data, b"")
+
+            session = self.mgr._procs[self.slugs[0]]
+            self.assertEqual(session.bytes_served, 0)
+            self.assertFalse(session.first_seg_logged)
+            self.assertEqual(self.mgr.bandwidth.snapshot()["total_sent_mb"], bw_after_pl)
+
+            # Real GET counts bytes normally
+            r_get_seg = self.client.get(f"/{self.slugs[0]}/seg_1_000.ts")
+            self.assertEqual(r_get_seg.status_code, 200)
+            self.assertEqual(len(r_get_seg.data), len(seg_payload))
+            r_get_seg.close()
+            self.assertEqual(session.bytes_served, len(seg_payload))
+            self.assertTrue(session.first_seg_logged)
+
+    def test_epg_plain_xml_with_misleading_gzip_header_and_large_preamble(self) -> None:
+        preamble = b"<!-- " + (b"x" * 6000) + b" -->\n"
+        plain_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            + preamble
+            + b'<tv><channel id="1"><display-name>CCTV1</display-name></channel></tv>\n'
+        )
+
+        class MisleadingHeaderResponse:
+            headers = {"Content-Encoding": "gzip"}
+
+            def __init__(self, data: bytes) -> None:
+                self._bio = io.BytesIO(data)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self) -> MisleadingHeaderResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+        with mock.patch("urllib.request.urlopen", return_value=MisleadingHeaderResponse(plain_xml)):
+            self.assertTrue(self.mgr.epg.refresh(force=True))
+            self.assertEqual(self.mgr.epg.lookup_channel("CCTV-1高清", "CCTV-1高清")[0], "CCTV1")
+
+    def test_vaapi_fallback_no_history_pollution_and_single_discontinuity_bump(self) -> None:
+        cfg_va = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            hls_dir=self.root / "hls_va_fb",
+            ffmpeg_hwaccel="auto",
+            wait_playlist_timeout=0.8,
+        )
+        mgr_va = proxy_app.ProxyManager(cfg_va)
+        mgr_va.reload_if_changed()
+        client_va = proxy_app.create_app(mgr_va).test_client()
+        created: list[FakePopen] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            start_num = int(cmd[cmd.index("-start_number") + 1]) if "-start_number" in cmd else 0
+            seg_tpl = Path(cmd[cmd.index("-hls_segment_filename") + 1]).name
+            seg0 = seg_tpl.replace("%03d", f"{start_num:03d}")
+            seg1 = seg_tpl.replace("%03d", f"{start_num + 1:03d}")
+            body = (
+                f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
+                f"#EXT-X-MEDIA-SEQUENCE:{start_num}\n"
+                f"#EXTINF:2.0,\n{seg0}\n#EXTINF:2.0,\n{seg1}\n"
+            ).encode("utf-8")
+            vf = cmd[cmd.index("-vf") + 1]
+            # Fail the 2nd launch (reconnect attempt on vaapi_full) to force fallback to vaapi_nodeint
+            if len(created) == 1 and "deinterlace_vaapi" in vf:
+                p = FakePopen(
+                    cmd,
+                    exit_code=1,
+                    stderr_bytes=b"deinterlace_vaapi: Invalid argument\n",
+                    create_playlist=False,
+                )
+            else:
+                p = FakePopen(cmd, create_playlist=True, playlist_body=body, segments={seg0: b"A", seg1: b"B"})
+            created.append(p)
+            return p
+
+        try:
+            with mock.patch("iptv_proxy.manager.is_vaapi_available", return_value=True), \
+                 mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+                # 1st play succeeds on vaapi_full -> next_media_seq=2
+                r1 = client_va.get(f"/{self.slugs[0]}/index.m3u8")
+                self.assertEqual(r1.status_code, 200)
+                # Simulate mid-stream drop
+                created[0].returncode = 1
+
+                # 2nd play reconnects (start_number=2): vaapi_full fails -> falls back to vaapi_nodeint
+                r2 = client_va.get(f"/{self.slugs[0]}/index.m3u8")
+                self.assertEqual(r2.status_code, 200)
+                # Discontinuity sequence must be bumped only ONCE (0 with first seg present, not 1)
+                self.assertIn(b"#EXT-X-DISCONTINUITY-SEQUENCE:0", r2.data)
+                self.assertEqual(mgr_va._discontinuity_seq[self.slugs[0]], 1)
+
+                # Watch history must only record the dead session, never internal fallback attempts
+                hist = mgr_va.get_history()
+                self.assertEqual(len(hist), 1)
+                self.assertEqual(hist[0]["reason"], "dead")
+        finally:
+            mgr_va.shutdown()
+
+    def test_stale_client_pruning_dead_reason_single_pid_sample_and_settings_str_bool(self) -> None:
+        with mock.patch("app.subprocess.Popen", side_effect=lambda cmd, **_kw: FakePopen(cmd, create_playlist=True)):
+            self.assertEqual(self.client.get(f"/{self.slugs[0]}/index.m3u8", headers={"X-Real-IP": "10.0.0.9"}).status_code, 200)
+            session = self.mgr._procs[self.slugs[0]]
+            session.clients["10.0.0.1"] = time.monotonic() - 120.0
+
+            with mock.patch.object(self.mgr.metrics, "sample_pid", wraps=self.mgr.metrics.sample_pid) as spy_pid:
+                st = self.client.get("/health").get_json()
+                # sample_pid must only be called once for the single active ffmpeg PID
+                self.assertEqual(spy_pid.call_count, 1)
+
+            self.assertEqual([c["ip"] for c in st["streams"][self.slugs[0]]["clients"]], ["10.0.0.9"])
+            self.assertNotIn("10.0.0.1", session.clients)
+
+            # Dead process reaped by cleanup_idle records reason='dead' (not 'idle timeout')
+            session.proc.returncode = 1
+            self.mgr.cleanup_idle()
+            hist = self.mgr.get_history()
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]["reason"], "dead")
+
+        # /api/settings safely parses string "false" as False
+        r_set = self.client.post("/api/settings", json={"epg_optimize_tvg_name": "false"})
+        self.assertEqual(r_set.status_code, 200)
+        self.assertFalse(r_set.get_json()["epg_optimize_tvg_name"])
+
+    def test_concurrent_stderr_drain_and_health_status_safe(self) -> None:
+        errors: list[Exception] = []
+        stop = threading.Event()
+        with mock.patch("app.subprocess.Popen", side_effect=lambda cmd, **_kw: FakePopen(cmd, create_playlist=True)):
+            self.assertEqual(self.client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+            session = self.mgr._procs[self.slugs[0]]
+
+            def writer() -> None:
+                i = 0
+                while not stop.is_set():
+                    with session.stderr_lock:
+                        session.stderr_tail.append(f"warn line {i}")
+                    i += 1
+
+            t = threading.Thread(target=writer, daemon=True)
+            t.start()
+            try:
+                for _ in range(100):
+                    try:
+                        st = self.mgr.health_status()
+                        self.assertIn(self.slugs[0], st["streams"])
+                    except Exception as exc:
+                        errors.append(exc)
+            finally:
+                stop.set()
+                t.join(timeout=2.0)
+
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":
