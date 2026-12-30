@@ -357,6 +357,8 @@ class TestFFmpegCommandBuilder(unittest.TestCase):
         self.assertNotIn("append_list", hls_flags)
         self.assertIn("delete_segments", hls_flags)
         self.assertIn("omit_endlist", hls_flags)
+        self.assertIn("temp_file", hls_flags)
+        self.assertIn("independent_segments", hls_flags)
 
     def test_vaapi_cmd_flags(self) -> None:
         cfg = proxy_app.Config(ffmpeg_hwaccel="vaapi", ffmpeg_maxrate="5000k", ffmpeg_bufsize="10000k")

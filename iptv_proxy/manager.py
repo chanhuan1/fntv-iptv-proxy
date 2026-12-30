@@ -830,7 +830,7 @@ class ProxyManager:
                 content = playlist.read_bytes()
             except OSError:
                 content = b""
-            if b"#EXTINF:" in content:
+            if b"#EXTINF:" in content and b".ts" in content:
                 return self._serve_playlist_bytes(session, content), 200
 
         deadline = time.monotonic() + self.cfg.wait_playlist_timeout
@@ -844,8 +844,10 @@ class ProxyManager:
             except OSError:
                 content = b""
 
-            if b"#EXTINF:" in content:
+            if b"#EXTINF:" in content and b".ts" in content:
                 session.ready = True
+                elapsed = max(0.0, time.monotonic() - session.started_at)
+                log.info("Playlist ready for %s in %.2fs", session.label, elapsed)
                 return self._serve_playlist_bytes(session, content), 200
 
             rc = session.proc.poll()

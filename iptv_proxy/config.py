@@ -119,8 +119,8 @@ class Config:
     ffmpeg_scale: str = ""
     ffmpeg_max_height: int = 1080
     ffmpeg_timeout: float = 5.0
-    ffmpeg_analyzeduration: str = "1000000"
-    ffmpeg_probesize: str = "1000000"
+    ffmpeg_analyzeduration: str = "500000"
+    ffmpeg_probesize: str = "500000"
     ffmpeg_gop: int = 50
     hls_time: int = 2
     hls_init_time: int = 1
@@ -141,8 +141,8 @@ class Config:
         public_base = env_str("PUBLIC_BASE_URL", "").rstrip("/")
         preset = env_str("FFMPEG_PRESET", "superfast") or "superfast"
         audio_bitrate = env_str("FFMPEG_AUDIO_BITRATE", "128k") or "128k"
-        analyzeduration = env_str("FFMPEG_ANALYZEDURATION", "1000000") or "1000000"
-        probesize = env_str("FFMPEG_PROBESIZE", "1000000") or "1000000"
+        analyzeduration = env_str("FFMPEG_ANALYZEDURATION", "500000") or "500000"
+        probesize = env_str("FFMPEG_PROBESIZE", "500000") or "500000"
 
         copy_video = env_bool("FFMPEG_COPY_VIDEO", False)
         video_mode = env_choice(

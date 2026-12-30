@@ -81,6 +81,7 @@ def probe_stream(url: str, cfg: Config, *, timeout_override: float | None = None
     cmd = [
         "ffprobe",
         "-v", "error",
+        "-fflags", "+nobuffer",
     ]
     if scheme in {"rtsp", "rtsps"}:
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", timeout_us])
@@ -294,6 +295,7 @@ def build_ffmpeg_cmd(
             "-vf", ",".join(vf_parts),
             "-c:v", "h264_vaapi",
             "-bf", "0",
+            "-async_depth", "1",
         ])
         if cfg.ffmpeg_maxrate:
             cmd.extend(["-rc_mode", "VBR", "-b:v", cfg.ffmpeg_maxrate, "-maxrate", cfg.ffmpeg_maxrate])
@@ -317,6 +319,7 @@ def build_ffmpeg_cmd(
             "-vf", ",".join(vf_parts),
             "-c:v", "h264_vaapi",
             "-bf", "0",
+            "-async_depth", "1",
         ])
         if cfg.ffmpeg_maxrate:
             cmd.extend(["-rc_mode", "VBR", "-b:v", cfg.ffmpeg_maxrate, "-maxrate", cfg.ffmpeg_maxrate])
@@ -372,7 +375,7 @@ def build_ffmpeg_cmd(
         "-hls_time", str(cfg.hls_time),
         "-hls_init_time", str(cfg.hls_init_time),
         "-hls_list_size", str(cfg.hls_list_size),
-        "-hls_flags", "delete_segments+omit_endlist",
+        "-hls_flags", "delete_segments+omit_endlist+temp_file+independent_segments",
     ])
     if start_number > 0:
         cmd.extend(["-start_number", str(start_number)])
