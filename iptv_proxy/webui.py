@@ -138,6 +138,12 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
   }}
   .toast.show {{ opacity: 1; }}
   label.chk {{ display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; cursor: pointer; }}
+  .switch-wrap {{
+    display: inline-flex; align-items: center; gap: 8px; padding: 5px 10px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+    font-size: 13px; color: var(--text); cursor: pointer; user-select: none;
+  }}
+  .switch-wrap input {{ accent-color: var(--accent-2); width: 15px; height: 15px; cursor: pointer; margin: 0; }}
 </style>
 </head>
 <body>
@@ -154,6 +160,10 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       <a class="btn" href="/health" target="_blank">/health</a>
       <button id="btn-reload">重载 M3U</button>
       <button id="btn-epg">刷新 EPG</button>
+      <label class="switch-wrap" title="开启后按 EPG 对齐 tvg-name（飞牛会将高清/标清合并为同一频道的多线路）；关闭则高清与标清独立显示为不同频道。切换后需在飞牛影视刷新直播源生效。">
+        <input type="checkbox" id="chk-merge-lines" checked>
+        <span>合并同名线路</span>
+      </label>
       <label class="chk"><input type="checkbox" id="chk-auto" checked> 自动刷新(3s)</label>
     </div>
   </header>
@@ -360,6 +370,9 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       ? "4K/超高分辨率自动限制 ≤" + st.max_height + "p"
       : "保持源分辨率";
 
+    if (typeof st.epg_optimize_tvg_name === "boolean") {{
+      $("chk-merge-lines").checked = st.epg_optimize_tvg_name;
+    }}
     const epg = st.epg || {{}};
     if (!epg.enabled) {{
       $("card-epg").textContent = "已关闭";
@@ -678,6 +691,27 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     }} catch (e) {{ showToast("EPG 刷新失败"); }}
     finally {{ $("btn-epg").disabled = false; }}
   }};
+  $("chk-merge-lines").addEventListener("change", async () => {{
+    const enabled = $("chk-merge-lines").checked;
+    $("chk-merge-lines").disabled = true;
+    try {{
+      const r = await fetchJson("/api/settings", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ epg_optimize_tvg_name: enabled }}),
+      }});
+      $("chk-merge-lines").checked = !!r.epg_optimize_tvg_name;
+      showToast(enabled
+        ? "已开启线路合并，请在飞牛影视刷新直播源"
+        : "已关闭线路合并（高清/标清独立显示），请在飞牛影视刷新直播源");
+      refreshAll();
+    }} catch (e) {{
+      $("chk-merge-lines").checked = !enabled;
+      showToast("切换失败");
+    }} finally {{
+      $("chk-merge-lines").disabled = false;
+    }}
+  }});
   $("btn-probe-all").onclick = async () => {{
     try {{
       await fetchJson("/api/probe", {{

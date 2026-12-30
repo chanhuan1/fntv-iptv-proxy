@@ -1172,6 +1172,15 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
         self.assertEqual(meta_no_opt["tvg-name"], "CCTV-1高清")
         self.assertEqual(meta_no_opt["tvg-logo"], "https://epg.example/icons/cctv1.png")
 
+        # Runtime toggle via POST /api/settings immediately invalidates M3U cache
+        r_set = self.client.post("/api/settings", json={"epg_optimize_tvg_name": False})
+        self.assertEqual(r_set.status_code, 200)
+        self.assertFalse(r_set.get_json()["epg_optimize_tvg_name"])
+        self.assertFalse(self.client.get("/api/status").get_json()["epg_optimize_tvg_name"])
+        m3u_unmerged = self.client.get("/iptv.m3u").get_data(as_text=True)
+        self.assertIn('tvg-name="CCTV-1高清"', m3u_unmerged)
+        self.assertIn('tvg-logo="https://epg.example/icons/cctv1.png"', m3u_unmerged)
+
     def test_seamless_hls_continuity_and_channel_name_in_logs(self) -> None:
         spawned_cmds: list[list[str]] = []
         created_procs: list[FakePopen] = []

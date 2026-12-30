@@ -305,6 +305,13 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
         ok = mgr.epg.refresh(force=True)
         return jsonify({"ok": ok, "epg": mgr.epg.status()})
 
+    @flask_app.route("/api/settings", methods=["POST"])
+    def api_settings() -> Response:
+        payload = request.get_json(silent=True) or {}
+        if "epg_optimize_tvg_name" in payload:
+            mgr.set_epg_optimize_tvg_name(bool(payload["epg_optimize_tvg_name"]))
+        return jsonify({"ok": True, "epg_optimize_tvg_name": mgr._epg_optimize_tvg_name})
+
     @flask_app.route("/api/probe", methods=["POST"])
     def api_probe() -> Response:
         payload = request.get_json(silent=True) or {}

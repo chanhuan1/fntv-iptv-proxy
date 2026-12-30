@@ -141,6 +141,7 @@ class _StreamSession:
     video_backend: str = "software"
     copy_audio: bool = False
     ready: bool = False
+    first_seg_logged: bool = False
     cleaned: bool = False
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=20))
 
@@ -246,7 +247,7 @@ class ProxyManager:
         self._channels_by_slug: dict[str, dict[str, Any]] = {}
         self._rtsp: dict[str, str] = {}
         self._source_epg_url: str | None = None
-        self._m3u_render_cache: dict[tuple[tuple[str, int, int, int] | None, str, str, int], bytes] = {}
+        self._m3u_render_cache: dict[tuple[tuple[str, int, int, int] | None, str, str, int, bool], bytes] = {}
 
         self._procs: dict[str, _StreamSession] = {}
         self._fail_until: dict[str, float] = {}
@@ -257,6 +258,7 @@ class ProxyManager:
         self._discontinuity_seq: dict[str, int] = {}
         self._vaapi_disabled = False
         self._gen = 0
+        self._epg_optimize_tvg_name = self.cfg.epg_optimize_tvg_name
 
         # Background low-concurrency probe job state
         self._probe_job_lock = threading.Lock()
@@ -398,11 +400,24 @@ class ProxyManager:
             return f"{base_url}/epg.xml"
         return upstream
 
+    def set_epg_optimize_tvg_name(self, enabled: bool) -> bool:
+        """Toggle EPG tvg-name normalization (channel line merging in fnTV) at runtime."""
+        val = bool(enabled)
+        with self._lock:
+            changed = self._epg_optimize_tvg_name != val
+            self._epg_optimize_tvg_name = val
+            if changed:
+                self._m3u_render_cache.clear()
+        if changed:
+            log.info("Channel line merge (EPG tvg-name optimization) set to %s", val)
+        return val
+
     def render_proxy_m3u_bytes(self, base_url: str) -> bytes:
         epg_url = self.effective_epg_url(base_url)
         epg_ver = self.epg.version
         with self._lock:
-            cache_key = (self._m3u_sig, base_url, epg_url, epg_ver)
+            optimize_tvg_name = self._epg_optimize_tvg_name
+            cache_key = (self._m3u_sig, base_url, epg_url, epg_ver, optimize_tvg_name)
             cached = self._m3u_render_cache.get(cache_key)
             if cached is not None:
                 return cached
@@ -416,7 +431,7 @@ class ProxyManager:
             auto_logo=self.cfg.auto_logo,
             logo_url_template=self.cfg.logo_url_template,
             epg_lookup=self.epg.lookup_channel if self.cfg.epg_proxy else None,
-            optimize_tvg_name=self.cfg.epg_optimize_tvg_name,
+            optimize_tvg_name=optimize_tvg_name,
         ).encode("utf-8")
         with self._lock:
             if len(self._m3u_render_cache) >= 32:
@@ -434,6 +449,7 @@ class ProxyManager:
             channels = list(self._channels)
             active_slugs = set(self._procs.keys())
             probes = dict(self._probe_cache)
+            optimize_tvg_name = self._epg_optimize_tvg_name
 
         epg_lookup = self.epg.lookup_channel if self.cfg.epg_proxy else None
         result: list[dict[str, Any]] = []
@@ -444,7 +460,7 @@ class ProxyManager:
                 auto_logo=self.cfg.auto_logo,
                 logo_url_template=self.cfg.logo_url_template,
                 epg_lookup=epg_lookup,
-                optimize_tvg_name=self.cfg.epg_optimize_tvg_name,
+                optimize_tvg_name=optimize_tvg_name,
             )
             probe = probes.get(ch["url"])
             result.append({
@@ -953,6 +969,13 @@ class ProxyManager:
         try:
             fh = open(seg_path, "rb")
             size = os.fstat(fh.fileno()).st_size
+            should_log = False
+            with self._lock:
+                if not session.first_seg_logged:
+                    session.first_seg_logged = True
+                    should_log = True
+            if should_log:
+                log.info("First segment served for %s: %s (%.1f KB)", session.label, filename, size / 1024.0)
             return fh, size
         except OSError:
             if fh is not None:
@@ -1106,6 +1129,7 @@ class ProxyManager:
             "channels": total_channels,
             "hwaccel": self._active_hwaccel_label(),
             "max_height": self.cfg.ffmpeg_max_height,
+            "epg_optimize_tvg_name": self._epg_optimize_tvg_name,
             "epg": self.epg.status(),
             "probe_job": self.probe_status(),
             "streams": streams_info,
