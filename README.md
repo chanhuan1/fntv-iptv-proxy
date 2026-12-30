@@ -225,6 +225,7 @@ docker logs -f fntv-iptv-proxy
 | `FFMPEG_TIMEOUT` | `5` | 拉流连接/读写超时（秒） |
 | `HLS_TIME` | `2` | 常规 HLS 切片时长（秒） |
 | `HLS_INIT_TIME` | `1` | 首个 HLS 切片时长（秒，越小换台越快） |
+| `HLS_READY_SEGMENTS` | `2` | 首次起播前等待就绪的最少切片数（`1`–`5`，默认 `2` 保证飞牛等播放器首播不因单切片失败） |
 | `HLS_LIST_SIZE` | `10` | 播放列表保留切片数量 |
 | `PROBE_CONCURRENCY` | `2` | Web 面板批量测活的最大并发 `ffprobe` 数量（`1`–`8`） |
 | `LOG_BUFFER_SIZE` | `300` | Web 面板保留的内存日志条数（`50`–`5000`） |

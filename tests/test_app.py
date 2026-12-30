@@ -49,16 +49,21 @@ class FakePopen:
         self.out_dir = out_playlist.parent
         seg_template = Path(cmd[cmd.index("-hls_segment_filename") + 1]).name
         first_seg_name = seg_template.replace("%03d", "000")
+        second_seg_name = seg_template.replace("%03d", "001")
         self.first_seg_name = first_seg_name
         if playlist_body is None:
-            playlist_body = f"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\n{first_seg_name}\n".encode("utf-8")
+            playlist_body = (
+                f"#EXTM3U\n#EXT-X-VERSION:3\n"
+                f"#EXTINF:1.0,\n{first_seg_name}\n"
+                f"#EXTINF:2.0,\n{second_seg_name}\n"
+            ).encode("utf-8")
         if create_playlist:
             def _writer() -> None:
                 if playlist_delay > 0:
                     time.sleep(playlist_delay)
                 if self.returncode is None:
                     self.out_dir.mkdir(parents=True, exist_ok=True)
-                    default_segs = {first_seg_name: b"TSDATA", "seg_000.ts": b"TSDATA"}
+                    default_segs = {first_seg_name: b"TSDATA", second_seg_name: b"TSDATA2", "seg_000.ts": b"TSDATA"}
                     for name, payload in (segments or default_segs).items():
                         (self.out_dir / name).write_bytes(payload)
                     out_playlist.write_bytes(playlist_body)
@@ -1303,6 +1308,35 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
         logs_warn = self.client.get("/api/logs?level=WARNING&limit=50").get_json()["entries"]
         self.assertEqual(len(logs_warn), 1)
         self.assertEqual(logs_warn[0]["level"], "WARNING")
+
+    def test_wait_for_playlist_waits_for_min_ready_segments(self) -> None:
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            p = FakePopen(cmd, create_playlist=False)
+            p.out_dir.mkdir(parents=True, exist_ok=True)
+            pl = p.out_dir / "index.m3u8"
+            # Initially write only 1 tiny 0.5s segment
+            (p.out_dir / "seg_1_000.ts").write_bytes(b"A")
+            pl.write_bytes(b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:0.5,\nseg_1_000.ts\n")
+
+            def _append_second() -> None:
+                time.sleep(0.12)
+                (p.out_dir / "seg_1_001.ts").write_bytes(b"B")
+                pl.write_bytes(
+                    b"#EXTM3U\n#EXT-X-VERSION:3\n"
+                    b"#EXTINF:0.5,\nseg_1_000.ts\n"
+                    b"#EXTINF:2.0,\nseg_1_001.ts\n"
+                )
+
+            threading.Thread(target=_append_second, daemon=True).start()
+            return p
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            t0 = time.monotonic()
+            r = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(r.status_code, 200)
+            self.assertGreaterEqual(elapsed, 0.1)
+            self.assertIn(b"seg_1_001.ts", r.data)
 
 
 if __name__ == "__main__":

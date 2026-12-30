@@ -179,8 +179,19 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
     flask_app = Flask(__name__)
     flask_app.config["PROXY_MANAGER"] = mgr
 
-    @flask_app.route("/<slug>/<filename>")
+    @flask_app.route("/<slug>/<filename>", methods=["GET", "HEAD", "OPTIONS"])
     def serve_file(slug: str, filename: str) -> Response:
+        if request.method == "OPTIONS":
+            return Response(
+                "",
+                status=204,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Access-Control-Allow-Headers": "*",
+                },
+            )
+
         if not _SLUG_RE.fullmatch(slug):
             abort(404)
 
@@ -217,6 +228,7 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
 
         opened = mgr.open_segment(slug, filename)
         if opened is None:
+            log.warning("Segment not found for %s: %s", slug, filename)
             abort(404)
         fh, size = opened
         return _stream_file_response(fh, size)

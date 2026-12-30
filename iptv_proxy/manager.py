@@ -31,6 +31,7 @@ log = logging.getLogger("iptv")
 _PROBE_CACHE_TTL = 3600.0
 _RELOAD_STAT_INTERVAL = 0.5
 _MEDIA_SEQ_RE = re.compile(rb"#EXT-X-MEDIA-SEQUENCE:(\d+)")
+_EXTINF_DUR_RE = re.compile(rb"#EXTINF:([0-9]+(?:\.[0-9]+)?)")
 
 _VAAPI_ERR_KEYWORDS = (
     "vaapi",
@@ -171,6 +172,12 @@ def _drain_stderr(label: str, stream: Any, tail: deque[str] | None = None) -> No
             stream.close()
         except Exception:
             pass
+
+
+def _playlist_stats(content: bytes) -> tuple[int, float]:
+    """Return (segment_count, total_duration_seconds) from an HLS playlist."""
+    durs = [float(m.group(1)) for m in _EXTINF_DUR_RE.finditer(content)]
+    return len(durs), sum(durs)
 
 
 def rewrite_playlist_for_continuity(content: bytes, session: _StreamSession) -> tuple[bytes, int]:
@@ -835,6 +842,9 @@ class ProxyManager:
 
         deadline = time.monotonic() + self.cfg.wait_playlist_timeout
 
+        min_segments = max(1, self.cfg.hls_ready_segments)
+        min_duration = 1.5 if min_segments >= 2 else 0.0
+
         while True:
             if self._stopping:
                 return None, 503
@@ -844,11 +854,19 @@ class ProxyManager:
             except OSError:
                 content = b""
 
-            if b"#EXTINF:" in content and b".ts" in content:
-                session.ready = True
-                elapsed = max(0.0, time.monotonic() - session.started_at)
-                log.info("Playlist ready for %s in %.2fs", session.label, elapsed)
-                return self._serve_playlist_bytes(session, content), 200
+            if b".ts" in content:
+                seg_count, total_dur = _playlist_stats(content)
+                if seg_count >= min_segments and total_dur >= min_duration:
+                    session.ready = True
+                    elapsed = max(0.0, time.monotonic() - session.started_at)
+                    log.info(
+                        "Playlist ready for %s in %.2fs (%d segments, %.1fs)",
+                        session.label,
+                        elapsed,
+                        seg_count,
+                        total_dur,
+                    )
+                    return self._serve_playlist_bytes(session, content), 200
 
             rc = session.proc.poll()
             if rc is not None:

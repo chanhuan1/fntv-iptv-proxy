@@ -125,6 +125,7 @@ class Config:
     hls_time: int = 2
     hls_init_time: int = 1
     hls_list_size: int = 10
+    hls_ready_segments: int = 2
     probe_concurrency: int = 2
     log_buffer_size: int = 300
     log_level: str = "INFO"
@@ -167,6 +168,8 @@ class Config:
 
         hls_time = env_int("HLS_TIME", 2, min_value=1)
         hls_init_time = env_int("HLS_INIT_TIME", 1, min_value=1, max_value=hls_time)
+        hls_list_size = env_int("HLS_LIST_SIZE", 10, min_value=3)
+        hls_ready_segments = env_int("HLS_READY_SEGMENTS", 2, min_value=1, max_value=min(5, hls_list_size))
 
         logo_template = env_str("LOGO_URL_TEMPLATE", DEFAULT_LOGO_URL_TEMPLATE)
         if logo_template and "{name}" not in logo_template:
@@ -213,7 +216,8 @@ class Config:
             ffmpeg_gop=env_int("FFMPEG_GOP", 50, min_value=0),
             hls_time=hls_time,
             hls_init_time=hls_init_time,
-            hls_list_size=env_int("HLS_LIST_SIZE", 10, min_value=3),
+            hls_list_size=hls_list_size,
+            hls_ready_segments=hls_ready_segments,
             probe_concurrency=env_int("PROBE_CONCURRENCY", 2, min_value=1, max_value=8),
             log_buffer_size=env_int("LOG_BUFFER_SIZE", 300, min_value=50, max_value=5000),
             log_level=(env_str("LOG_LEVEL", "INFO") or "INFO").upper(),
