@@ -29,6 +29,7 @@ class FakePopen:
         cmd: list[str],
         *,
         exit_code: int | None = None,
+        stdout_bytes: bytes = b"",
         stderr_bytes: bytes = b"",
         create_playlist: bool = False,
         playlist_delay: float = 0.0,
@@ -40,6 +41,7 @@ class FakePopen:
         FakePopen._registry[self.pid] = self
         self.cmd = cmd
         self.returncode = exit_code
+        self.stdout = io.BytesIO(stdout_bytes)
         self.stderr = io.BytesIO(stderr_bytes)
         self.terminated = False
         self.killed = False
@@ -1347,6 +1349,80 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertGreaterEqual(elapsed, 0.1)
             self.assertIn(b"seg_1_001.ts", r.data)
+
+    def test_metrics_parsers_and_bandwidth_meter(self) -> None:
+        from iptv_proxy import metrics as m
+
+        self.assertEqual(m._parse_proc_stat_cpu("cpu  100 20 30 400 50 0 0 0\ncpu0 1 2 3 4\n"), (450, 600))
+        self.assertEqual(
+            m._parse_pid_stat_ticks("1234 (ff mpeg) S 1 2 3 4 5 6 7 8 9 10 250 75 0 0 20 0 1 0 100"),
+            325,
+        )
+        self.assertEqual(m._parse_pid_rss_kb("Name:\tffmpeg\nVmRSS:\t   65536 kB\n"), 65536)
+        self.assertEqual(
+            m._parse_meminfo_mb("MemTotal:       4096000 kB\nMemAvailable:   3072000 kB\n"),
+            (1000.0, 4000.0),
+        )
+
+        bw = m.BandwidthMeter(window_s=2.0)
+        bw.record(500_000)
+        snap = bw.snapshot()
+        self.assertEqual(snap["egress_kbps"], 2000.0)
+        self.assertEqual(snap["egress_mbps"], 2.0)
+        self.assertGreater(snap["total_sent_mb"], 0.4)
+
+    def test_stream_progress_bitrate_clients_and_watch_history(self) -> None:
+        progress_bytes = b"fps=25.0\nspeed=1.03x\ndrop_frames=2\nprogress=continue\n"
+        seg0_payload = b"A" * 200_000
+        seg1_payload = b"B" * 400_000
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            self.assertIn("-progress", cmd)
+            self.assertEqual(cmd[cmd.index("-progress") + 1], "pipe:1")
+            return FakePopen(
+                cmd,
+                stdout_bytes=progress_bytes,
+                create_playlist=True,
+                segments={"seg_1_000.ts": seg0_payload, "seg_1_001.ts": seg1_payload},
+            )
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            headers = {"X-Forwarded-For": "192.168.1.50, 10.0.0.1", "X-Forwarded-Scheme": "https"}
+            r_pl = self.client.get(f"/{self.slugs[0]}/index.m3u8", headers=headers)
+            self.assertEqual(r_pl.status_code, 200)
+            r_seg = self.client.get(f"/{self.slugs[0]}/seg_1_000.ts", headers=headers)
+            self.assertEqual(r_seg.status_code, 200)
+            self.assertEqual(len(r_seg.data), len(seg0_payload))
+            r_seg.close()
+            # Let progress reader thread consume stdout_bytes
+            time.sleep(0.05)
+
+            st = self.client.get("/api/status", headers={"Forwarded": "proto=https", "Host": "tv.example.com"}).get_json()
+            self.assertEqual(st["effective_base_url"], "https://tv.example.com")
+            self.assertIn("system", st)
+            self.assertGreater(st["system"]["egress_kbps"], 0)
+
+            s_info = st["streams"][self.slugs[0]]
+            self.assertEqual(s_info["fps"], 25.0)
+            self.assertEqual(s_info["speed"], 1.03)
+            self.assertEqual(s_info["drop_frames"], 2)
+            # (200_000 + 400_000) * 8 / 3.0s / 1000 = 1600.0 kbps
+            self.assertEqual(s_info["bitrate_kbps"], 1600.0)
+            self.assertEqual([c["ip"] for c in s_info["clients"]], ["192.168.1.50"])
+            self.assertGreater(s_info["bytes_served_mb"], 0.1)
+
+            # Stopping stream records watch history
+            self.assertTrue(self.client.post(f"/api/streams/{self.slugs[0]}/stop").get_json()["stopped"])
+            hist = self.client.get("/api/history").get_json()["entries"]
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]["name"], "CCTV-1高清")
+            self.assertEqual(hist[0]["clients"], ["192.168.1.50"])
+            self.assertEqual(hist[0]["bitrate_kbps"], 1600.0)
+            self.assertEqual(hist[0]["reason"], "manual stop")
+
+            # Clearing history works
+            self.assertTrue(self.client.post("/api/history/clear").get_json()["ok"])
+            self.assertEqual(self.client.get("/api/history").get_json()["entries"], [])
 
 
 if __name__ == "__main__":

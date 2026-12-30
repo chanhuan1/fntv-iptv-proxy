@@ -18,6 +18,7 @@ from typing import Any, BinaryIO
 from .config import Config, DEFAULT_EPG_URL, DEFAULT_M3U_CANDIDATES, LOG_DATEFMT
 from .epg import EPGCache
 from .m3u import generate_proxy_m3u, parse_m3u, resolve_channel_metadata
+from .metrics import BandwidthMeter, SystemMetricsCollector
 from .transcoder import (
     ProbeResult,
     build_ffmpeg_cmd,
@@ -32,6 +33,7 @@ _PROBE_CACHE_TTL = 3600.0
 _RELOAD_STAT_INTERVAL = 0.5
 _MEDIA_SEQ_RE = re.compile(rb"#EXT-X-MEDIA-SEQUENCE:(\d+)")
 _EXTINF_DUR_RE = re.compile(rb"#EXTINF:([0-9]+(?:\.[0-9]+)?)")
+_EXTINF_SEG_RE = re.compile(rb"#EXTINF:([0-9]+(?:\.[0-9]+)?)[^\n]*\r?\n\s*([^\s#][^\r\n]*)")
 
 _VAAPI_ERR_KEYWORDS = (
     "vaapi",
@@ -135,6 +137,7 @@ class _StreamSession:
     out_dir: Path
     started_at: float
     last_access: float
+    started_wall: float = field(default_factory=time.time)
     session_gen: int = 0
     start_number: int = 0
     discontinuity_seq: int = 0
@@ -143,6 +146,13 @@ class _StreamSession:
     ready: bool = False
     first_seg_logged: bool = False
     cleaned: bool = False
+    fps: float | None = None
+    speed: float | None = None
+    drop_frames: int = 0
+    bitrate_kbps: float | None = None
+    bytes_served: int = 0
+    clients: dict[str, float] = field(default_factory=dict)
+    seen_clients: list[str] = field(default_factory=list)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=20))
 
     @property
@@ -173,6 +183,82 @@ def _drain_stderr(label: str, stream: Any, tail: deque[str] | None = None) -> No
             stream.close()
         except Exception:
             pass
+
+
+def _parse_progress_line(session: _StreamSession, line: str) -> None:
+    if "=" not in line:
+        return
+    key, raw_val = line.split("=", 1)
+    key = key.strip()
+    val = raw_val.strip()
+    if not val or val.upper() == "N/A":
+        return
+    if key == "fps":
+        try:
+            fps_v = float(val)
+            if fps_v >= 0:
+                session.fps = round(fps_v, 1)
+        except ValueError:
+            pass
+    elif key == "speed":
+        try:
+            sp_v = float(val.rstrip("xX"))
+            if sp_v >= 0:
+                session.speed = round(sp_v, 2)
+        except ValueError:
+            pass
+    elif key == "drop_frames":
+        try:
+            session.drop_frames = max(0, int(val))
+        except ValueError:
+            pass
+    elif key == "bitrate" and session.bitrate_kbps is None:
+        cleaned = val.lower().replace("kbits/s", "").strip()
+        try:
+            br = float(cleaned)
+            if br > 0:
+                session.bitrate_kbps = round(br, 1)
+        except ValueError:
+            pass
+
+
+def _drain_progress(session: _StreamSession, stream: Any) -> None:
+    try:
+        for raw_line in iter(stream.readline, b""):
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if text:
+                _parse_progress_line(session, text)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _compute_hls_bitrate_kbps(out_dir: Path, content: bytes) -> float | None:
+    """Compute actual HLS output bitrate (kbps) from current playlist segments on disk."""
+    total_bytes = 0
+    total_dur = 0.0
+    for m in _EXTINF_SEG_RE.finditer(content):
+        try:
+            dur = float(m.group(1))
+            seg_name = m.group(2).decode("ascii", errors="ignore").strip()
+        except ValueError:
+            continue
+        if dur <= 0 or not seg_name or "/" in seg_name or "\\" in seg_name:
+            continue
+        try:
+            sz = os.path.getsize(out_dir / seg_name)
+        except OSError:
+            continue
+        if sz > 0:
+            total_bytes += sz
+            total_dur += dur
+    if total_bytes <= 0 or total_dur <= 0.1:
+        return None
+    return round((total_bytes * 8.0) / total_dur / 1000.0, 1)
 
 
 def _playlist_stats(content: bytes) -> tuple[int, float]:
@@ -259,6 +345,9 @@ class ProxyManager:
         self._vaapi_disabled = False
         self._gen = 0
         self._epg_optimize_tvg_name = self.cfg.epg_optimize_tvg_name
+        self._history: deque[dict[str, Any]] = deque(maxlen=100)
+        self.bandwidth = BandwidthMeter(window_s=5.0)
+        self.metrics = SystemMetricsCollector()
 
         # Background low-concurrency probe job state
         self._probe_job_lock = threading.Lock()
@@ -605,7 +694,7 @@ class ProxyManager:
         )
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
         }
         if os.name == "posix":
@@ -631,12 +720,58 @@ class ProxyManager:
                 log.warning("ffmpeg for %s exited unexpectedly (rc=%s)", session.label, rc)
         return dead
 
+    def _record_history(self, session: _StreamSession, reason: str) -> None:
+        duration_s = round(max(0.0, time.monotonic() - session.started_at), 1)
+        if not session.ready and duration_s < 1.0:
+            return
+        with self._lock:
+            ch = self._channels_by_slug.get(session.slug)
+            optimize_tvg_name = self._epg_optimize_tvg_name
+        group = ""
+        if ch is not None:
+            meta = resolve_channel_metadata(
+                ch,
+                auto_group=self.cfg.auto_group,
+                auto_logo=False,
+                epg_lookup=self.epg.lookup_channel if self.cfg.epg_proxy else None,
+                optimize_tvg_name=optimize_tvg_name,
+            )
+            group = meta.get("group-title", "")
+        entry = {
+            "slug": session.slug,
+            "name": session.name,
+            "group": group,
+            "video": session.video_backend,
+            "audio": "copy" if session.copy_audio else "aac",
+            "started_at": round(session.started_wall, 1),
+            "ended_at": round(time.time(), 1),
+            "duration_s": duration_s,
+            "clients": list(session.seen_clients),
+            "bitrate_kbps": session.bitrate_kbps,
+            "bytes_served_mb": round(session.bytes_served / (1024.0 * 1024.0), 2),
+            "reason": reason,
+        }
+        with self._lock:
+            self._history.append(entry)
+
+    def get_history(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        capped = max(1, min(limit, 200))
+        with self._lock:
+            items = list(self._history)
+        items.reverse()
+        return items[:capped]
+
+    def clear_history(self) -> None:
+        with self._lock:
+            self._history.clear()
+
     def _terminate_session(self, session: _StreamSession, *, reason: str = "stopped") -> None:
         with self._lock:
             if session.cleaned:
                 return
             session.cleaned = True
 
+        self._record_history(session, reason)
         proc = session.proc
         if proc.poll() is None:
             log.info("Stopping ffmpeg for %s (%s)", session.label, reason)
@@ -678,12 +813,21 @@ class ProxyManager:
         self._terminate_session(session, reason=reason)
         return True
 
+    @staticmethod
+    def _touch_client_locked(session: _StreamSession, client_ip: str, now: float) -> None:
+        if not client_ip:
+            return
+        session.clients[client_ip] = now
+        if client_ip not in session.seen_clients and len(session.seen_clients) < 20:
+            session.seen_clients.append(client_ip)
+
     def ensure_stream(
         self,
         slug: str,
         *,
         force_software: bool = False,
         backend_override: str | None = None,
+        client_ip: str = "",
     ) -> tuple[_StreamSession | None, int | None]:
         """Ensure an active FFmpeg session for slug. Returns (session, error_status)."""
         now = time.monotonic()
@@ -703,6 +847,7 @@ class ProxyManager:
                 existing = self._procs.get(slug)
                 if existing is not None and existing.proc.poll() is None:
                     existing.last_access = now
+                    self._touch_client_locked(existing, client_ip, now)
                     early_result = (existing, None)
                 elif not bypass_cooldown and self._fail_until.get(slug, 0.0) > now:
                     early_result = (None, 502)
@@ -737,6 +882,7 @@ class ProxyManager:
                 existing = self._procs.get(slug)
                 if existing is not None and existing.proc.poll() is None:
                     existing.last_access = now
+                    self._touch_client_locked(existing, client_ip, now)
                     session = existing
                 else:
                     if existing is not None:
@@ -763,11 +909,12 @@ class ProxyManager:
                         stderr_tail: deque[str] = deque(maxlen=20)
                         label = _channel_label(slug, ch_name)
                         log.info(
-                            "Starting ffmpeg for %s (video=%s, audio=%s%s)",
+                            "Starting ffmpeg for %s (video=%s, audio=%s%s%s)",
                             label,
                             video_backend,
                             "copy" if copy_audio else "aac",
                             f", seq={start_number}" if start_number > 0 else "",
+                            f", client={client_ip}" if client_ip else "",
                         )
                         try:
                             proc = self._spawn_ffmpeg(
@@ -802,6 +949,15 @@ class ProxyManager:
                                 copy_audio=copy_audio,
                                 stderr_tail=stderr_tail,
                             )
+                            self._touch_client_locked(session, client_ip, now)
+                            stdout_stream = getattr(proc, "stdout", None)
+                            if stdout_stream is not None:
+                                threading.Thread(
+                                    target=_drain_progress,
+                                    args=(session, stdout_stream),
+                                    daemon=True,
+                                    name=f"ffmpeg-progress-{session_gen}",
+                                ).start()
                             self._procs[slug] = session
 
         for old in to_terminate:
@@ -832,11 +988,15 @@ class ProxyManager:
 
     def _serve_playlist_bytes(self, session: _StreamSession, raw_content: bytes) -> bytes:
         rewritten, next_seq = rewrite_playlist_for_continuity(raw_content, session)
+        br = _compute_hls_bitrate_kbps(session.out_dir, raw_content)
         with self._lock:
+            if br is not None:
+                session.bitrate_kbps = br
             if self._procs.get(session.slug) is session:
                 session.last_access = time.monotonic()
             if next_seq > self._next_media_seq.get(session.slug, 0):
                 self._next_media_seq[session.slug] = next_seq
+        self.bandwidth.record(len(rewritten))
         return rewritten
 
     def wait_for_playlist(self, session: _StreamSession) -> tuple[bytes | None, int]:
@@ -909,6 +1069,7 @@ class ProxyManager:
                             session.slug,
                             force_software=(next_backend == "software"),
                             backend_override=next_backend,
+                            client_ip=session.seen_clients[0] if session.seen_clients else "",
                         )
                         if fb_err is not None or fb_session is None:
                             return None, fb_err or 502
@@ -953,7 +1114,7 @@ class ProxyManager:
         if detached or session.out_dir.exists():
             self._terminate_session(session, reason="startup failed or timed out")
 
-    def open_segment(self, slug: str, filename: str) -> tuple[BinaryIO, int] | None:
+    def open_segment(self, slug: str, filename: str, *, client_ip: str = "") -> tuple[BinaryIO, int] | None:
         """Open a TS segment for zero-copy streaming without spawning a new ffmpeg."""
         now = time.monotonic()
         with self._lock:
@@ -963,6 +1124,7 @@ class ProxyManager:
             if session is None:
                 return None
             session.last_access = now
+            self._touch_client_locked(session, client_ip, now)
             seg_path = session.out_dir / filename
 
         fh: BinaryIO | None = None
@@ -971,9 +1133,11 @@ class ProxyManager:
             size = os.fstat(fh.fileno()).st_size
             should_log = False
             with self._lock:
+                session.bytes_served += size
                 if not session.first_seg_logged:
                     session.first_seg_logged = True
                     should_log = True
+            self.bandwidth.record(size)
             if should_log:
                 log.info("First segment served for %s: %s (%.1f KB)", session.label, filename, size / 1024.0)
             return fh, size
@@ -1094,34 +1258,81 @@ class ProxyManager:
         now = time.monotonic()
         dead: list[_StreamSession] = []
         epg_lookup = self.epg.lookup_channel if self.cfg.epg_proxy else None
+        client_window = min(max(self.cfg.idle_timeout, 15.0), 30.0)
         with self._lock:
             dead.extend(self._reap_dead_locked())
             active = len(self._procs)
             total_channels = len(self._channels)
-            streams_info: dict[str, Any] = {}
-            for slug, s in self._procs.items():
-                ch = self._channels_by_slug.get(slug)
-                group = ""
-                if ch is not None:
-                    meta = resolve_channel_metadata(
-                        ch,
-                        auto_group=self.cfg.auto_group,
-                        auto_logo=False,
-                        epg_lookup=epg_lookup,
-                    )
-                    group = meta.get("group-title", "")
-                streams_info[slug] = {
-                    "name": s.name,
-                    "group": group,
-                    "video": s.video_backend,
-                    "audio": "copy" if s.copy_audio else "aac",
-                    "ready": s.ready,
-                    "uptime_s": round(max(0.0, now - s.started_at), 1),
-                    "idle_s": round(max(0.0, now - s.last_access), 1),
-                    "stderr_tail": list(s.stderr_tail)[-5:],
-                }
+            sessions_snapshot = list(self._procs.items())
+            channels_by_slug = dict(self._channels_by_slug)
+            optimize_tvg_name = self._epg_optimize_tvg_name
+
         for session in dead:
             self._terminate_session(session, reason="dead")
+
+        live_pids: list[int] = []
+        streams_info: dict[str, Any] = {}
+        for slug, s in sessions_snapshot:
+            pid = getattr(s.proc, "pid", 0) or 0
+            if pid > 0:
+                live_pids.append(pid)
+            pid_stats = self.metrics.sample_pid(pid)
+
+            # Refresh real HLS bitrate from disk if playlist exists
+            if s.ready:
+                try:
+                    raw_pl = (s.out_dir / "index.m3u8").read_bytes()
+                    br = _compute_hls_bitrate_kbps(s.out_dir, raw_pl)
+                    if br is not None:
+                        s.bitrate_kbps = br
+                except OSError:
+                    pass
+
+            ch = channels_by_slug.get(slug)
+            group = ""
+            if ch is not None:
+                meta = resolve_channel_metadata(
+                    ch,
+                    auto_group=self.cfg.auto_group,
+                    auto_logo=False,
+                    epg_lookup=epg_lookup,
+                    optimize_tvg_name=optimize_tvg_name,
+                )
+                group = meta.get("group-title", "")
+
+            with self._lock:
+                active_clients = [
+                    {"ip": ip, "idle_s": round(max(0.0, now - ts), 1)}
+                    for ip, ts in sorted(s.clients.items(), key=lambda kv: kv[1], reverse=True)
+                    if (now - ts) <= client_window
+                ]
+                bytes_mb = round(s.bytes_served / (1024.0 * 1024.0), 2)
+
+            streams_info[slug] = {
+                "name": s.name,
+                "group": group,
+                "video": s.video_backend,
+                "audio": "copy" if s.copy_audio else "aac",
+                "ready": s.ready,
+                "uptime_s": round(max(0.0, now - s.started_at), 1),
+                "idle_s": round(max(0.0, now - s.last_access), 1),
+                "fps": s.fps,
+                "speed": s.speed,
+                "drop_frames": s.drop_frames,
+                "bitrate_kbps": s.bitrate_kbps,
+                "cpu_pct": pid_stats["cpu_pct"],
+                "mem_mb": pid_stats["mem_mb"],
+                "bytes_served_mb": bytes_mb,
+                "clients": active_clients,
+                "stderr_tail": list(s.stderr_tail)[-5:],
+            }
+
+        self.metrics.prune_pids(set(live_pids))
+        sys_metrics = self.metrics.snapshot(
+            hls_dir=self.cfg.hls_dir,
+            ffmpeg_pids=live_pids,
+            bandwidth=self.bandwidth,
+        )
         return {
             "status": "ok",
             "active_streams": active,
@@ -1129,7 +1340,8 @@ class ProxyManager:
             "channels": total_channels,
             "hwaccel": self._active_hwaccel_label(),
             "max_height": self.cfg.ffmpeg_max_height,
-            "epg_optimize_tvg_name": self._epg_optimize_tvg_name,
+            "epg_optimize_tvg_name": optimize_tvg_name,
+            "system": sys_metrics,
             "epg": self.epg.status(),
             "probe_job": self.probe_status(),
             "streams": streams_info,

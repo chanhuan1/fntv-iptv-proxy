@@ -247,6 +247,8 @@ def build_ffmpeg_cmd(
         "-nostdin",
         "-hide_banner",
         "-loglevel", "error",
+        "-nostats",
+        "-progress", "pipe:1",
     ]
 
     if video_backend in {"vaapi_full", "vaapi_nodeint"}:

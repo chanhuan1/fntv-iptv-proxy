@@ -144,6 +144,13 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     font-size: 13px; color: var(--text); cursor: pointer; user-select: none;
   }}
   .switch-wrap input {{ accent-color: var(--accent-2); width: 15px; height: 15px; cursor: pointer; margin: 0; }}
+  .alert-banner {{
+    display: none; margin-bottom: 14px; padding: 10px 14px; border-radius: 8px;
+    background: rgba(245,158,11,.15); border: 1px solid rgba(245,158,11,.45); color: #fde68a; font-size: 13px;
+  }}
+  .alert-banner.show {{ display: block; }}
+  .client-list {{ display: flex; flex-wrap: wrap; gap: 4px; }}
+  .metric-row {{ display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }}
 </style>
 </head>
 <body>
@@ -168,6 +175,8 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     </div>
   </header>
 
+  <div class="alert-banner" id="https-warn"></div>
+
   <div class="cards">
     <div class="card">
       <div class="label">频道总数</div>
@@ -175,9 +184,14 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       <div class="meta" id="card-channels-meta">加载中...</div>
     </div>
     <div class="card">
-      <div class="label">实时转码流</div>
+      <div class="label">实时转码流 / 出站带宽</div>
       <div class="val" id="card-streams">{active_count}</div>
       <div class="meta" id="card-streams-meta">-</div>
+    </div>
+    <div class="card">
+      <div class="label">系统资源 (CPU / 内存 / HLS)</div>
+      <div class="val" id="card-sys">-</div>
+      <div class="meta" id="card-sys-meta">-</div>
     </div>
     <div class="card">
       <div class="label">硬件加速 / 分辨率上限</div>
@@ -202,15 +216,44 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
           <thead>
             <tr>
               <th>频道</th>
-              <th>分组</th>
-              <th>视频 / 音频</th>
-              <th>状态</th>
+              <th>编码 / 性能</th>
+              <th>码率 / 资源</th>
+              <th>观看客户端</th>
               <th>运行 / 空闲</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody id="streams-body">
             <tr><td colspan="6" class="empty">当前没有正在播放的频道</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>最近观看记录</h2>
+      <div class="toolbar">
+        <span class="slug" id="history-count"></span>
+        <button class="sm" id="btn-clear-history">清空记录</button>
+      </div>
+    </div>
+    <div class="sec-body">
+      <div class="table-wrap" style="max-height:260px;">
+        <table>
+          <thead>
+            <tr>
+              <th>开始时间</th>
+              <th>频道</th>
+              <th>客户端 IP</th>
+              <th>编码 / 码率</th>
+              <th>时长 / 流量</th>
+              <th>结束原因</th>
+            </tr>
+          </thead>
+          <tbody id="history-body">
+            <tr><td colspan="6" class="empty">暂无观看记录</td></tr>
           </tbody>
         </table>
       </div>
@@ -287,6 +330,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
   const state = {{
     channels: [],
     status: null,
+    history: [],
     logs: [],
     timer: null,
   }};
@@ -352,13 +396,61 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     return await r.json();
   }}
 
+  function fmtBitrate(kbps) {{
+    if (!kbps || kbps <= 0) return "-";
+    if (kbps >= 1000) return (kbps / 1000).toFixed(2) + " Mbps";
+    return Math.round(kbps) + " kbps";
+  }}
+
+  function fmtReason(r) {{
+    const map = {{
+      "idle timeout": "空闲自动停止",
+      "manual stop": "手动停止",
+      "evicted or dead": "并发淘汰/退出",
+      "dead": "异常退出",
+      "shutdown": "服务停止",
+      "channel removed or updated": "频道变更",
+      "startup failed or timed out": "启动失败/超时",
+    }};
+    return map[r] || r || "-";
+  }}
+
   function renderStatus(st) {{
     state.status = st;
+    const warnEl = $("https-warn");
+    if (window.location.protocol === "https:" && st.effective_base_url && st.effective_base_url.startsWith("http://")) {{
+      warnEl.textContent = "提醒：当前通过 HTTPS 访问面板，但代理识别到的地址为 " + st.effective_base_url +
+        "（反代可能未传递 X-Forwarded-Proto: https）。为避免飞牛网页端被 Mixed Content 拦截，请在环境变量中设置 PUBLIC_BASE_URL=" +
+        window.location.origin;
+      warnEl.classList.add("show");
+    }} else {{
+      warnEl.classList.remove("show");
+    }}
+
     $("summary-line").textContent =
       st.channels + " channels, " + st.active_streams + " active streams (hwaccel: " + st.hwaccel + ")";
     $("card-channels").textContent = String(st.channels);
+
+    const sys = st.system || {{}};
+    const entries = Object.entries(st.streams || {{}});
+    const uniqueClients = new Set();
+    for (const [, info] of entries) {{
+      for (const c of (info.clients || [])) uniqueClients.add(c.ip);
+    }}
+    const bwText = sys.egress_mbps >= 0.05
+      ? (sys.egress_mbps.toFixed(2) + " Mbps")
+      : ((sys.egress_kbps || 0).toFixed(0) + " kbps");
     $("card-streams").textContent = st.active_streams + " / " + st.max_concurrent;
-    $("card-streams-meta").textContent = st.active_streams > 0 ? "正在按需转码输出 HLS" : "当前空闲，按需启动";
+    $("card-streams-meta").textContent =
+      "出站 " + bwText + " · 在线 " + uniqueClients.size + " 台设备 · 累计 " + (sys.total_sent_mb || 0) + " MB";
+
+    const cpuStr = sys.cpu_pct != null ? ("CPU " + sys.cpu_pct + "%") : "CPU -";
+    $("card-sys").textContent = cpuStr;
+    const memPart = sys.proc_rss_mb != null
+      ? ("进程 " + sys.proc_rss_mb + " MB" + (sys.mem_used_mb != null ? " / 容器 " + sys.mem_used_mb + " MB" : ""))
+      : (sys.mem_used_mb != null ? ("内存 " + sys.mem_used_mb + (sys.mem_total_mb ? "/" + sys.mem_total_mb : "") + " MB") : "内存 -");
+    const hlsPart = "HLS " + (sys.hls_used_mb || 0) + (sys.hls_total_mb ? "/" + Math.round(sys.hls_total_mb) : "") + " MB";
+    $("card-sys-meta").textContent = memPart + " · " + hlsPart;
 
     const hwLabelMap = {{
       vaapi_full: "VAAPI 全硬解+硬编",
@@ -401,7 +493,6 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
 
     const tbody = $("streams-body");
     tbody.textContent = "";
-    const entries = Object.entries(st.streams || {{}});
     if (entries.length === 0) {{
       const tr = document.createElement("tr");
       const td = document.createElement("td");
@@ -416,11 +507,12 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
 
         const tdName = document.createElement("td");
         const title = document.createElement("div");
-        title.textContent = info.name || slug;
         title.style.fontWeight = "600";
+        title.textContent = (info.name || slug) + " ";
+        title.appendChild(makeBadge(info.ready ? "播放中" : "启动中", info.ready ? "ok" : "warn"));
         const sub = document.createElement("div");
         sub.className = "slug";
-        sub.textContent = slug;
+        sub.textContent = slug + (info.group ? " · " + info.group : "");
         tdName.appendChild(title);
         tdName.appendChild(sub);
         if (info.stderr_tail && info.stderr_tail.length > 0) {{
@@ -432,17 +524,56 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
         }}
         tr.appendChild(tdName);
 
-        const tdGroup = document.createElement("td");
-        tdGroup.appendChild(makeBadge(info.group || "-", ""));
-        tr.appendChild(tdGroup);
+        const tdPerf = document.createElement("td");
+        const row1 = document.createElement("div");
+        row1.className = "metric-row";
+        row1.appendChild(makeBadge(info.video + " / " + info.audio, "info"));
+        if (info.fps != null) {{
+          row1.appendChild(makeBadge(info.fps + " fps", ""));
+        }}
+        if (info.speed != null) {{
+          const spCls = info.speed < 0.95 ? "warn" : "ok";
+          row1.appendChild(makeBadge(info.speed.toFixed(2) + "x", spCls));
+        }}
+        tdPerf.appendChild(row1);
+        if (info.drop_frames > 0) {{
+          const df = document.createElement("div");
+          df.className = "slug";
+          df.style.color = "#fcd34d";
+          df.textContent = "丢帧: " + info.drop_frames;
+          tdPerf.appendChild(df);
+        }}
+        tr.appendChild(tdPerf);
 
-        const tdCodec = document.createElement("td");
-        tdCodec.appendChild(makeBadge(info.video + " / " + info.audio, "info"));
-        tr.appendChild(tdCodec);
+        const tdRes = document.createElement("td");
+        const brDiv = document.createElement("div");
+        brDiv.style.fontWeight = "600";
+        brDiv.textContent = fmtBitrate(info.bitrate_kbps);
+        const procSub = document.createElement("div");
+        procSub.className = "slug";
+        const parts = [];
+        if (info.cpu_pct != null) parts.push("CPU " + info.cpu_pct + "%");
+        if (info.mem_mb != null) parts.push(info.mem_mb + " MB");
+        if (info.bytes_served_mb > 0) parts.push("已传 " + info.bytes_served_mb + " MB");
+        procSub.textContent = parts.length ? parts.join(" · ") : "-";
+        tdRes.appendChild(brDiv);
+        tdRes.appendChild(procSub);
+        tr.appendChild(tdRes);
 
-        const tdReady = document.createElement("td");
-        tdReady.appendChild(makeBadge(info.ready ? "播放中" : "启动中", info.ready ? "ok" : "warn"));
-        tr.appendChild(tdReady);
+        const tdClients = document.createElement("td");
+        const cList = info.clients || [];
+        if (cList.length === 0) {{
+          tdClients.className = "slug";
+          tdClients.textContent = "-";
+        }} else {{
+          const wrapC = document.createElement("div");
+          wrapC.className = "client-list";
+          for (const c of cList) {{
+            wrapC.appendChild(makeBadge(c.ip, ""));
+          }}
+          tdClients.appendChild(wrapC);
+        }}
+        tr.appendChild(tdClients);
 
         const tdTime = document.createElement("td");
         tdTime.textContent = fmtDur(info.uptime_s) + " / 空闲 " + fmtDur(info.idle_s);
@@ -470,6 +601,78 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       }}
     }}
     $("streams-updated").textContent = "更新于 " + fmtTime(Date.now() / 1000);
+  }}
+
+  function renderHistory() {{
+    const list = state.history || [];
+    $("history-count").textContent = list.length > 0 ? ("共 " + list.length + " 条") : "";
+    const tbody = $("history-body");
+    tbody.textContent = "";
+    if (list.length === 0) {{
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "empty";
+      td.textContent = "暂无观看记录";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }}
+    for (const item of list) {{
+      const tr = document.createElement("tr");
+
+      const tdTs = document.createElement("td");
+      tdTs.className = "slug";
+      tdTs.textContent = fmtTime(item.started_at);
+      tr.appendChild(tdTs);
+
+      const tdCh = document.createElement("td");
+      const nm = document.createElement("div");
+      nm.style.fontWeight = "500";
+      nm.textContent = item.name || item.slug;
+      tdCh.appendChild(nm);
+      if (item.group) {{
+        const grp = document.createElement("div");
+        grp.className = "slug";
+        grp.textContent = item.group;
+        tdCh.appendChild(grp);
+      }}
+      tr.appendChild(tdCh);
+
+      const tdCli = document.createElement("td");
+      const cliArr = item.clients || [];
+      if (cliArr.length === 0) {{
+        tdCli.className = "slug";
+        tdCli.textContent = "-";
+      }} else {{
+        const wrapC = document.createElement("div");
+        wrapC.className = "client-list";
+        for (const ip of cliArr) wrapC.appendChild(makeBadge(ip, ""));
+        tdCli.appendChild(wrapC);
+      }}
+      tr.appendChild(tdCli);
+
+      const tdCodec = document.createElement("td");
+      tdCodec.appendChild(makeBadge(item.video + "/" + item.audio, "info"));
+      if (item.bitrate_kbps) {{
+        const br = document.createElement("div");
+        br.className = "slug";
+        br.textContent = fmtBitrate(item.bitrate_kbps);
+        tdCodec.appendChild(br);
+      }}
+      tr.appendChild(tdCodec);
+
+      const tdDur = document.createElement("td");
+      tdDur.textContent = fmtDur(item.duration_s) + (item.bytes_served_mb > 0 ? (" · " + item.bytes_served_mb + " MB") : "");
+      tr.appendChild(tdDur);
+
+      const tdReason = document.createElement("td");
+      tdReason.className = "slug";
+      tdReason.textContent = fmtReason(item.reason);
+      tr.appendChild(tdReason);
+
+      tbody.appendChild(tr);
+    }}
   }}
 
   function getFilteredChannels() {{
@@ -659,14 +862,17 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
   async function refreshAll() {{
     try {{
       const lvl = $("log-level").value;
-      const [st, chResp, logResp] = await Promise.all([
+      const [st, chResp, histResp, logResp] = await Promise.all([
         fetchJson("/api/status"),
         fetchJson("/api/channels"),
+        fetchJson("/api/history?limit=50"),
         fetchJson("/api/logs?level=" + encodeURIComponent(lvl) + "&limit=200"),
       ]);
       renderStatus(st);
       state.channels = chResp.channels || [];
       renderChannels();
+      state.history = histResp.entries || [];
+      renderHistory();
       state.logs = logResp.entries || [];
       renderLogs();
     }} catch (e) {{
@@ -742,6 +948,13 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       showToast("正在取消测活");
       refreshAll();
     }} catch (e) {{ showToast("取消失败"); }}
+  }};
+  $("btn-clear-history").onclick = async () => {{
+    try {{
+      await fetchJson("/api/history/clear", {{ method: "POST" }});
+      showToast("已清空观看记录");
+      refreshAll();
+    }} catch (e) {{ showToast("清空失败"); }}
   }};
 
   $("ch-search").addEventListener("input", renderChannels);

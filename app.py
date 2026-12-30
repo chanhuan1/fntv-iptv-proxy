@@ -58,6 +58,7 @@ from iptv_proxy.webui import render_dashboard_html
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SEGMENT_RE = re.compile(r"^seg_(?:\d+_)?\d+\.ts$")
+_FORWARDED_PROTO_RE = re.compile(r"(?:^|[;,\s])proto=(https?)(?:[;,\s]|$)", re.IGNORECASE)
 
 __all__ = [
     "Config",
@@ -114,11 +115,30 @@ def _first_header_token(raw: str | None) -> str:
     return ""
 
 
+def get_client_ip() -> str:
+    """Resolve real client IP from reverse proxy headers or remote_addr."""
+    for header in ("X-Forwarded-For", "X-Real-IP"):
+        token = _first_header_token(request.headers.get(header))
+        if token and len(token) <= 64 and not any(ch.isspace() for ch in token):
+            return token
+    return (request.remote_addr or "").strip()
+
+
 def get_base_url(cfg: Config) -> str:
     if cfg.public_base_url:
         return cfg.public_base_url
 
-    proto = _first_header_token(request.headers.get("X-Forwarded-Proto")).lower()
+    proto = ""
+    for header in ("X-Forwarded-Proto", "X-Forwarded-Scheme", "X-Scheme"):
+        candidate = _first_header_token(request.headers.get(header)).lower()
+        if candidate in {"http", "https"}:
+            proto = candidate
+            break
+    if not proto:
+        fwd = request.headers.get("Forwarded") or ""
+        m_fwd = _FORWARDED_PROTO_RE.search(fwd)
+        if m_fwd:
+            proto = m_fwd.group(1).lower()
     if proto not in {"http", "https"}:
         proto = request.scheme
 
@@ -201,9 +221,10 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
             abort(404)
 
         mgr.reload_if_changed(force=is_playlist)
+        client_ip = get_client_ip()
 
         if is_playlist:
-            session, err = mgr.ensure_stream(slug)
+            session, err = mgr.ensure_stream(slug, client_ip=client_ip)
             if err is not None or session is None:
                 return Response(
                     f"Stream unavailable ({err or 502})\n",
@@ -226,7 +247,7 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
                 headers=_no_cache_headers(),
             )
 
-        opened = mgr.open_segment(slug, filename)
+        opened = mgr.open_segment(slug, filename, client_ip=client_ip)
         if opened is None:
             log.warning("Segment not found for %s: %s", slug, filename)
             abort(404)
@@ -280,7 +301,23 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
     @flask_app.route("/api/status")
     def api_status() -> Response:
         mgr.reload_if_changed(force=False)
-        return jsonify(mgr.health_status())
+        st = mgr.health_status()
+        st["effective_base_url"] = get_base_url(mgr.cfg)
+        return jsonify(st)
+
+    @flask_app.route("/api/history")
+    def api_history() -> Response:
+        raw_limit = request.args.get("limit", "50")
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            limit = 50
+        return jsonify({"entries": mgr.get_history(limit=limit)})
+
+    @flask_app.route("/api/history/clear", methods=["POST"])
+    def api_history_clear() -> Response:
+        mgr.clear_history()
+        return jsonify({"ok": True})
 
     @flask_app.route("/api/channels")
     def api_channels() -> Response:
