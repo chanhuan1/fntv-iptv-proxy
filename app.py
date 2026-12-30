@@ -1325,19 +1325,26 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
     return flask_app
 
 
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+
 def _configure_logging(level_name: str) -> None:
     level = getattr(logging, level_name.upper(), logging.INFO)
+    if not isinstance(level, int):
+        level = logging.INFO
     logging.basicConfig(
         stream=sys.stdout,
         level=level,
-        format="%(asctime)s %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
+        format=LOG_FORMAT,
+        datefmt=LOG_DATEFMT,
+        force=True,
     )
 
 
 def main() -> None:
+    _configure_logging(_env_str("LOG_LEVEL", "INFO") or "INFO")
     cfg = Config.from_env()
-    _configure_logging(cfg.log_level)
 
     manager = ProxyManager(cfg)
     manager.prepare_hls_dir()

@@ -161,6 +161,37 @@ class TestImportAndConfig(unittest.TestCase):
         self.assertEqual(cfg2.ffmpeg_scale, "")
         self.assertEqual(cfg2.waitress_threads, 4)
 
+    def test_configure_logging_includes_date_and_time(self) -> None:
+        import logging
+        import re
+
+        root = logging.getLogger()
+        orig_handlers = list(root.handlers)
+        orig_level = root.level
+        buf = io.StringIO()
+        try:
+            for h in orig_handlers:
+                root.removeHandler(h)
+            with mock.patch.object(proxy_app.sys, "stdout", buf):
+                proxy_app._configure_logging("INFO")
+                proxy_app.log.info("Listening on http://0.0.0.0:18888")
+                logging.getLogger("waitress").info("Serving on http://0.0.0.0:18888")
+        finally:
+            for h in list(root.handlers):
+                root.removeHandler(h)
+                h.close()
+            for h in orig_handlers:
+                root.addHandler(h)
+            root.setLevel(orig_level)
+
+        lines = buf.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        ts_re = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} INFO ")
+        self.assertRegex(lines[0], ts_re)
+        self.assertIn("Listening on http://0.0.0.0:18888", lines[0])
+        self.assertRegex(lines[1], ts_re)
+        self.assertIn("Serving on http://0.0.0.0:18888", lines[1])
+
 
 class TestM3UParserAndGenerator(unittest.TestCase):
     def setUp(self) -> None:
