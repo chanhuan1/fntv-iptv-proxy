@@ -16,6 +16,7 @@ RUN apk add --no-cache python3 ffmpeg tzdata && \
     chown -R appuser:appuser /app /config /tmp/hls
 
 COPY --chown=appuser:appuser app.py .
+COPY --chown=appuser:appuser iptv_proxy ./iptv_proxy
 
 ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1

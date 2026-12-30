@@ -21,11 +21,12 @@ flowchart LR
 
 ## 特性
 
-- **极速换台与低延迟** — `-fflags +nobuffer` + `-tune zerolatency` + 基于 `prev_forced_t` 的 1 秒首片关键帧（兼容非零 PTS 直播流）+ `-muxdelay 0`，首帧起播大幅缩短且单路内存占用更低
-- **Intel VAAPI 硬编与自动降级** — `x86_64` 镜像内置 `intel-media-driver` / `libva-intel-driver`，挂载 `/dev/dri` 即自动启用 GPU 硬件编码（大幅降低 NAS CPU 占用），驱动异常时自动无缝回退软编 `libx264`
-- **智能编码直通（`auto` / `copy`）** — 支持按频道自动探测（带结果缓存），已是 8-bit H.264 / 立体声 AAC 的源直接 `-c copy` 近零 CPU 转发，MPEG-2 / 1080i / 10-bit 源自动转码
-- **零拷贝 I/O 与高效缓存** — `.ts` 切片通过 WSGI `file_wrapper` 64KB 分块流式直传（不整包读入 Python 堆内存），带会话代数前缀避免重启串片并启用安全缓存；`/iptv.m3u` 内置渲染缓存；Linux 下 Waitress 启用 `poll()` 事件循环
-- **画质与兼容性保障** — 强制 8-bit `yuv420p`、智能反交错（1080i 源不拉丝）、立体声 AAC、VBV 码率上限与可选分辨率缩放，兼顾内网画质与外网上行带宽
+- **极速换台与断流无缝续播** — `-fflags +nobuffer` + `-tune zerolatency` + 基于 `prev_forced_t` 的 1 秒首片关键帧 + `-muxdelay 0`；上游断流重启时自动保持单调递增的 HLS `MEDIA-SEQUENCE` 并注入 `#EXT-X-DISCONTINUITY`，HTTP 源启用 `-reconnect`，避免播放器卡死
+- **Intel VAAPI 全链路硬解+硬编与 4K 自动降分辨率** — `x86_64` 镜像内置 `intel-media-driver` / `libva-intel-driver`，挂载 `/dev/dri` 即自动启用 VAAPI 硬件解码 + `deinterlace_vaapi` + `scale_vaapi`（4K/10-bit 源默认自动降为 8-bit 1080p NV12）+ `h264_vaapi` 硬编；遇异常源按频道自动三层降级（去硬件反交错 → CPU 解码+GPU 硬编 → `libx264` 软编）
+- **智能编码直通（`auto` / `copy`）** — 支持按频道自动探测（带并发去重与结果缓存），已是 8-bit 逐行 H.264（且不超过分辨率上限）/ 立体声 AAC 的源直接 `-c copy` 近零 CPU 转发
+- **频道自动增强与本地 EPG 代理** — 不修改原 M3U 文件，动态智能分组（4K/央视/卫视/地方/少儿教育/影视特色/轮播）、自动补全缺失台标；内置 `/epg.xml` 本地定时缓存代理（支持 `.xml`/`.xml.gz` 与 gzip 压缩响应），同步优化 `tvg-name` 提升节目单匹配率并消除 HTTPS 混合内容问题
+- **轻量 Web 运维面板与清晰日志** — 浏览器打开 `http://NAS_IP:18888/` 即可查看实时播放频道、一键停止转码流、搜索/按分组筛选频道、低并发批量/单频道测活（显示编码/分辨率/延迟/失败原因）及实时日志（自动脱敏密钥参数）；全部日志显示完整日期时间与中文频道名
+- **零拷贝 I/O 与高效缓存** — `.ts` 切片通过 WSGI `file_wrapper` 64KB 分块流式直传，带会话代数前缀避免重启串片并启用安全缓存；`/iptv.m3u` 内置渲染缓存；Linux 下 Waitress 启用 `poll()` 事件循环
 - **多协议与可靠热加载** — 支持 `rtsp/rtsps/http/https/rtp/udp`；目录挂载兼容原子保存与 UTF-8 BOM；基于 URL 生成稳定频道 ID，增删改频道不串台
 - **生产运维友好** — 全环境变量配置、FFmpeg 错误日志透出、`/health` 运行时指标、`HEALTHCHECK` 健康检查、`SIGTERM` 秒级优雅停止，支持 `linux/amd64` 与 `linux/arm64`
 
@@ -140,7 +141,16 @@ http://NAS_IP:18888/iptv.m3u
 
 代理自动检测文件变更并热加载，无需重启容器。
 
-## 查看日志与运行状态
+## Web 运维面板与日志监控
+
+直接访问 `http://NAS_IP:18888/` 即可打开内置运维看板（纯本地零外部 CDN 依赖）：
+
+- **实时活跃流**：查看正在观看的中文频道名、分组、编码模式、运行时长与空闲倒计时，支持一键手动停止
+- **频道列表与测活**：按分组/名称检索频道、复制单频道播放链接、手动触发低并发测活（`ffprobe` 检测可用性、分辨率、音视频编码与延迟）
+- **实时日志**：免 SSH 直接查看最近应用与 FFmpeg 日志（带 `YYYY-MM-DD HH:MM:SS` 日期时间，自动脱敏 URL 中的鉴权参数）
+- **本地 EPG 代理**：`http://NAS_IP:18888/epg.xml` 缓存上游节目单并支持面板一键刷新
+
+命令行查看容器日志：
 
 ```bash
 docker logs -f fntv-iptv-proxy
@@ -152,11 +162,21 @@ docker logs -f fntv-iptv-proxy
 {
   "status": "ok",
   "active_streams": 1,
+  "max_concurrent": 3,
   "channels": 189,
-  "hwaccel": "vaapi",
+  "hwaccel": "vaapi_full",
+  "max_height": 1080,
+  "epg": {
+    "enabled": true,
+    "cached": true,
+    "channels_indexed": 950,
+    "size_kb": 1420.5
+  },
   "streams": {
     "ch_a1b2c3d4": {
-      "video": "vaapi",
+      "name": "CCTV-1高清",
+      "group": "央视频道",
+      "video": "vaapi_full",
       "audio": "aac",
       "ready": true,
       "uptime_s": 42.3,
@@ -177,10 +197,17 @@ docker logs -f fntv-iptv-proxy
 | `WAITRESS_THREADS` | `32` | HTTP 工作线程数（最小 `4`） |
 | `WAIT_PLAYLIST_TIMEOUT` | `12` | 首个 HLS 切片等待超时（秒） |
 | `DEAD_SOURCE_COOLDOWN` | `5` | 死源失败冷却时间（秒，`0` 为关闭） |
-| `EPG_URL` | 透传或 `http://epg.51zmt.top:8000/e.xml` | 强制指定 EPG 地址；设为空字符串 `""` 可关闭 `x-tvg-url` |
+| `EPG_URL` | 透传或 `http://epg.51zmt.top:8000/e.xml` | 强制指定上游 EPG 地址；设为空字符串 `""` 可关闭 EPG |
+| `EPG_PROXY` | `true` | 开启本地 `/epg.xml` 缓存代理（支持 `.xml`/`.xml.gz` 并优化 `tvg-name` 匹配） |
+| `EPG_CACHE_TTL` | `21600` | 本地 EPG 缓存刷新间隔（秒，默认 6 小时，最小 `300`） |
+| `AUTO_GROUP` | `true` | 对缺失或通用分组（如 `IPTV`）自动按 4K/央视/卫视/地方/少儿教育/影视特色/轮播 分类 |
+| `AUTO_LOGO` | `true` | 自动补全缺失的 `tvg-logo`（优先取 EPG `<icon>`，否则使用 `LOGO_URL_TEMPLATE`） |
+| `LOGO_URL_TEMPLATE` | `https://live.fanmingming.com/tv/{name}.png` | 自动台标 URL 模板（含 `{name}` 占位符，留空关闭模板回退） |
 | `PUBLIC_BASE_URL` | 自动识别 | 固定 `/iptv.m3u` 中的访问域名/地址（如 `https://tv.example.com`） |
-| `FFMPEG_HWACCEL` | `auto` | 硬件加速：`auto`（检测到 `/dev/dri` 自动启用 VAAPI，失败回退软编）/ `vaapi` / `none` |
+| `FFMPEG_HWACCEL` | `auto` | 硬件加速：`auto`（检测到 `/dev/dri` 自动启用 VAAPI，失败自动降级）/ `vaapi` / `none` |
+| `FFMPEG_HWDECODE` | `auto` | 硬件解码：`auto`（VAAPI 启用时全链路硬解+硬编，异常源自动回退 CPU 解码）/ `vaapi` / `none` |
 | `FFMPEG_VAAPI_DEVICE` | `/dev/dri/renderD128` | VAAPI 渲染节点路径 |
+| `FFMPEG_MAX_HEIGHT` | `1080` | 最大输出高度（4K/2160p 自动降为 1080p，≤1080p 不放大；设 `0` 保持原分辨率；设置 `FFMPEG_SCALE` 时以之为准） |
 | `FFMPEG_VIDEO_MODE` | `transcode` | 视频模式：`transcode`（转码）/ `copy`（全直通）/ `auto`（探测后对 8-bit 逐行 H.264 自动直通） |
 | `FFMPEG_AUDIO_MODE` | `transcode` | 音频模式：`transcode`（转码立体声 AAC）/ `copy`（直通）/ `auto`（立体声 AAC 自动直通） |
 | `FFMPEG_COPY_VIDEO` | `false` | 兼容旧参数，设为 `true` 等效 `FFMPEG_VIDEO_MODE=copy` |
@@ -192,12 +219,14 @@ docker logs -f fntv-iptv-proxy
 | `FFMPEG_THREADS` | `2` | 每路软编线程数（`0` 为自动） |
 | `FFMPEG_GOP` | `50` | 最大关键帧间隔帧数 |
 | `FFMPEG_DEINTERLACE` | `true` | 智能反交错（仅对隔行源生效，1080p 源自动跳过） |
-| `FFMPEG_SCALE` | 空（原分辨率） | 可选缩放分辨率（如 `1280:-2` 降到 720p 节省 CPU 与外网带宽） |
+| `FFMPEG_SCALE` | 空（沿用 `FFMPEG_MAX_HEIGHT`） | 强制指定缩放分辨率（如 `1280:-2` 降到 720p 节省 CPU 与外网带宽） |
 | `FFMPEG_AUDIO_BITRATE` | `128k` | AAC 立体声音频码率 |
 | `FFMPEG_TIMEOUT` | `5` | 拉流连接/读写超时（秒） |
 | `HLS_TIME` | `2` | 常规 HLS 切片时长（秒） |
 | `HLS_INIT_TIME` | `1` | 首个 HLS 切片时长（秒，越小换台越快） |
 | `HLS_LIST_SIZE` | `10` | 播放列表保留切片数量 |
+| `PROBE_CONCURRENCY` | `2` | Web 面板批量测活的最大并发 `ffprobe` 数量（`1`–`8`） |
+| `LOG_BUFFER_SIZE` | `300` | Web 面板保留的内存日志条数（`50`–`5000`） |
 | `TZ` | `Asia/Shanghai` | 容器日志时区 |
 | `LOG_LEVEL` | `INFO` | 日志级别（`DEBUG`/`INFO`/`WARNING`/`ERROR`） |
 

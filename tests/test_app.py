@@ -110,10 +110,19 @@ class TestImportAndConfig(unittest.TestCase):
             "FFMPEG_COPY_VIDEO": "true",
             "FFMPEG_AUDIO_MODE": "auto",
             "FFMPEG_HWACCEL": "none",
+            "FFMPEG_HWDECODE": "none",
             "FFMPEG_SCALE": "1280:-2",
+            "FFMPEG_MAX_HEIGHT": "720",
             "HLS_TIME": "4",
             "HLS_INIT_TIME": "2",
             "EPG_URL": "",
+            "EPG_PROXY": "false",
+            "EPG_CACHE_TTL": "3600",
+            "AUTO_GROUP": "false",
+            "AUTO_LOGO": "false",
+            "LOGO_URL_TEMPLATE": "https://img.example/{name}.png",
+            "PROBE_CONCURRENCY": "4",
+            "LOG_BUFFER_SIZE": "500",
             "PUBLIC_BASE_URL": "https://tv.example.com/",
         }
         with mock.patch.dict(os.environ, env, clear=True):
@@ -135,10 +144,19 @@ class TestImportAndConfig(unittest.TestCase):
         self.assertEqual(cfg.ffmpeg_video_mode, "copy")
         self.assertEqual(cfg.ffmpeg_audio_mode, "auto")
         self.assertEqual(cfg.ffmpeg_hwaccel, "none")
+        self.assertEqual(cfg.ffmpeg_hwdecode, "none")
         self.assertEqual(cfg.ffmpeg_scale, "1280:-2")
+        self.assertEqual(cfg.ffmpeg_max_height, 720)
         self.assertEqual(cfg.hls_time, 4)
         self.assertEqual(cfg.hls_init_time, 2)
         self.assertEqual(cfg.epg_url, "")
+        self.assertFalse(cfg.epg_proxy)
+        self.assertEqual(cfg.epg_cache_ttl, 3600.0)
+        self.assertFalse(cfg.auto_group)
+        self.assertFalse(cfg.auto_logo)
+        self.assertEqual(cfg.logo_url_template, "https://img.example/{name}.png")
+        self.assertEqual(cfg.probe_concurrency, 4)
+        self.assertEqual(cfg.log_buffer_size, 500)
         self.assertEqual(cfg.public_base_url, "https://tv.example.com")
 
         bad_env = {
@@ -147,7 +165,11 @@ class TestImportAndConfig(unittest.TestCase):
             "FFMPEG_CRF": "99",
             "FFMPEG_DEINTERLACE": "maybe",
             "FFMPEG_HWACCEL": "cuda",
+            "FFMPEG_HWDECODE": "nvdec",
             "FFMPEG_SCALE": "1280;rm -rf /",
+            "FFMPEG_MAX_HEIGHT": "100",
+            "LOGO_URL_TEMPLATE": "https://img.example/no-placeholder.png",
+            "PROBE_CONCURRENCY": "99",
             "WAITRESS_THREADS": "1",
         }
         with mock.patch.dict(os.environ, bad_env, clear=True):
@@ -158,7 +180,11 @@ class TestImportAndConfig(unittest.TestCase):
         self.assertEqual(cfg2.ffmpeg_crf, 51)
         self.assertTrue(cfg2.ffmpeg_deinterlace)
         self.assertEqual(cfg2.ffmpeg_hwaccel, "auto")
+        self.assertEqual(cfg2.ffmpeg_hwdecode, "auto")
         self.assertEqual(cfg2.ffmpeg_scale, "")
+        self.assertEqual(cfg2.ffmpeg_max_height, 240)
+        self.assertEqual(cfg2.logo_url_template, "")
+        self.assertEqual(cfg2.probe_concurrency, 8)
         self.assertEqual(cfg2.waitress_threads, 4)
 
     def test_configure_logging_includes_date_and_time(self) -> None:
@@ -427,8 +453,23 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
         self.assertIn("no-cache", resp.headers["Cache-Control"])
         self.assertEqual(resp.headers["Access-Control-Allow-Origin"], "*")
         text = resp.get_data(as_text=True)
-        self.assertIn('#EXTM3U x-tvg-url="http://src.epg/e.xml"', text)
+        # Default EPG_PROXY=true points x-tvg-url to local /epg.xml proxy
+        self.assertIn('#EXTM3U x-tvg-url="https://tv.example.com/epg.xml"', text)
         self.assertIn(f"https://tv.example.com/{self.slugs[0]}/index.m3u8", text)
+
+        # When EPG_PROXY=false, upstream source EPG URL is passed through verbatim
+        mgr_direct_epg = proxy_app.ProxyManager(
+            proxy_app.Config(m3u_path=str(self.m3u), hls_dir=self.hls, epg_proxy=False)
+        )
+        mgr_direct_epg.reload_if_changed()
+        try:
+            resp_direct = proxy_app.create_app(mgr_direct_epg).test_client().get(
+                "/iptv.m3u",
+                headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "tv.example.com"},
+            )
+            self.assertIn('#EXTM3U x-tvg-url="http://src.epg/e.xml"', resp_direct.get_data(as_text=True))
+        finally:
+            mgr_direct_epg.shutdown()
 
         # Empty or malformed forwarded headers must fall back cleanly
         for bad_headers in (
@@ -746,25 +787,58 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
         self.assertEqual(list(self.hls.iterdir()), [])
 
     def test_vaapi_auto_fallback_and_preserve_on_dead_source(self) -> None:
-        # Case A: VAAPI driver error -> transparent fallback to software libx264 in same request
-        seen_codecs: list[str] = []
+        # Case A: VAAPI device error -> vaapi_full -> vaapi -> software libx264 in same request
+        seen_attempts: list[tuple[str, bool]] = []
 
         def fake_popen_vaapi_fail(cmd: list[str], **_kwargs: object) -> FakePopen:
             vcodec = cmd[cmd.index("-c:v") + 1]
-            seen_codecs.append(vcodec)
+            has_hwdec = "-hwaccel" in cmd
+            seen_attempts.append((vcodec, has_hwdec))
             if vcodec == "h264_vaapi":
                 return FakePopen(cmd, exit_code=1, stderr_bytes=b"Failed to create a VAAPI device\n", create_playlist=False)
             return FakePopen(cmd, create_playlist=True)
 
-        with mock.patch("app.is_vaapi_available", return_value=True), \
+        with mock.patch("iptv_proxy.manager.is_vaapi_available", return_value=True), \
              mock.patch("app.subprocess.Popen", side_effect=fake_popen_vaapi_fail):
             r = self.client.get(f"/{self.slugs[0]}/index.m3u8")
             self.assertEqual(r.status_code, 200)
-            self.assertEqual(seen_codecs, ["h264_vaapi", "libx264"])
+            self.assertEqual(seen_attempts, [("h264_vaapi", True), ("h264_vaapi", False), ("libx264", False)])
             self.assertTrue(self.mgr._vaapi_disabled)
             self.assertEqual(self.client.get("/health").get_json()["hwaccel"], "software")
 
-        # Case B: Dead RTSP source while VAAPI works -> returns 502 without disabling VAAPI
+        # Case B: Per-channel P010 / deinterlace_vaapi error -> retries vaapi_nodeint (keeps VAAPI enabled!)
+        mgr_p010 = proxy_app.ProxyManager(self.cfg)
+        mgr_p010.reload_if_changed()
+        client_p010 = proxy_app.create_app(mgr_p010).test_client()
+        seen_vf: list[str] = []
+
+        def fake_popen_p010(cmd: list[str], **_kwargs: object) -> FakePopen:
+            vf = cmd[cmd.index("-vf") + 1]
+            seen_vf.append(vf)
+            if "deinterlace_vaapi" in vf:
+                return FakePopen(
+                    cmd,
+                    exit_code=1,
+                    stderr_bytes=b"deinterlace_vaapi: Failed to inject frame into filter network: Invalid argument\n",
+                    create_playlist=False,
+                )
+            return FakePopen(cmd, create_playlist=True)
+
+        try:
+            with mock.patch("iptv_proxy.manager.is_vaapi_available", return_value=True), \
+                 mock.patch("app.subprocess.Popen", side_effect=fake_popen_p010):
+                r_p010 = client_p010.get(f"/{self.slugs[0]}/index.m3u8")
+                self.assertEqual(r_p010.status_code, 200)
+                self.assertEqual(len(seen_vf), 2)
+                self.assertIn("deinterlace_vaapi", seen_vf[0])
+                self.assertNotIn("deinterlace_vaapi", seen_vf[1])
+                self.assertIn("scale_vaapi=", seen_vf[1])
+                self.assertFalse(mgr_p010._vaapi_disabled)
+                self.assertEqual(mgr_p010._hwdecode_fallback.get("rtsp://10.0.0.1/ch1"), "vaapi_nodeint")
+        finally:
+            mgr_p010.shutdown()
+
+        # Case C: Dead RTSP source while VAAPI works -> returns 502 without disabling VAAPI
         mgr2 = proxy_app.ProxyManager(self.cfg)
         mgr2.reload_if_changed()
         client2 = proxy_app.create_app(mgr2).test_client()
@@ -775,7 +849,7 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
             return FakePopen(cmd, exit_code=1, stderr_bytes=b"rtsp://10.0.0.1/ch1: Connection refused\n", create_playlist=False)
 
         try:
-            with mock.patch("app.is_vaapi_available", return_value=True), \
+            with mock.patch("iptv_proxy.manager.is_vaapi_available", return_value=True), \
                  mock.patch("app.subprocess.Popen", side_effect=fake_popen_dead_rtsp):
                 r2 = client2.get(f"/{self.slugs[0]}/index.m3u8")
                 self.assertEqual(r2.status_code, 502)
@@ -810,7 +884,7 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
             return FakePopen(cmd, create_playlist=True)
 
         try:
-            with mock.patch("app.probe_stream", side_effect=fake_probe), \
+            with mock.patch("iptv_proxy.manager.probe_stream", side_effect=fake_probe), \
                  mock.patch("app.subprocess.Popen", side_effect=fake_popen):
                 self.assertEqual(client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
                 self.assertEqual(spawned[0][spawned[0].index("-c:v") + 1], "copy")
@@ -829,7 +903,7 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
             mgr.shutdown()
 
     def test_m3u_render_cache_and_invalidation(self) -> None:
-        with mock.patch("app.generate_proxy_m3u", wraps=proxy_app.generate_proxy_m3u) as spy:
+        with mock.patch("iptv_proxy.manager.generate_proxy_m3u", wraps=proxy_app.generate_proxy_m3u) as spy:
             r1 = self.client.get("/iptv.m3u")
             r2 = self.client.get("/iptv.m3u")
             self.assertEqual(r1.data, r2.data)
@@ -910,6 +984,314 @@ class TestProxyManagerAndRoutes(unittest.TestCase):
             server.close()
             t.join(timeout=3.0)
         self.assertFalse(t.is_alive())
+
+
+class TestEnhancementsAndOpsAPIs(unittest.TestCase):
+    def setUp(self) -> None:
+        FakePopen._registry.clear()
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            proc = FakePopen._registry.get(pgid)
+            if proc is None:
+                raise ProcessLookupError(pgid)
+            if sig == getattr(proxy_app.signal, "SIGKILL", 9):
+                proc.kill()
+            else:
+                proc.terminate()
+
+        self._killpg_patcher = mock.patch.object(proxy_app.os, "killpg", side_effect=fake_killpg, create=True)
+        self._killpg_patcher.start()
+        self.addCleanup(self._killpg_patcher.stop)
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.m3u = self.root / "iptv_channels.m3u"
+        self.m3u.write_text(
+            "#EXTM3U\n"
+            '#EXTINF:-1 tvg-id="1" tvg-name="CCTV-1高清" tvg-logo="" group-title="IPTV",CCTV-1高清\n'
+            "rtsp://10.0.0.1/ch1?AuthInfo=SUPERSECRET&userid=gf001\n"
+            '#EXTINF:-1 tvg-id="2" tvg-name="东方卫视4K" tvg-logo="" group-title="IPTV",东方卫视4K\n'
+            "rtsp://10.0.0.1/ch2?AuthInfo=SECRET2\n"
+            '#EXTINF:-1 tvg-id="3" tvg-name="重庆新闻高清" tvg-logo="" group-title="IPTV",重庆新闻高清\n'
+            "rtsp://10.0.0.1/ch3\n"
+            '#EXTINF:-1 tvg-id="4" tvg-name="爱电影(轮播频道)" tvg-logo="" group-title="我的收藏",爱电影(轮播频道)\n'
+            "http://10.0.0.1/ch4.ts\n",
+            encoding="utf-8",
+        )
+        self.cfg = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            hls_dir=self.root / "hls",
+            ffmpeg_hwaccel="none",
+            wait_playlist_timeout=0.6,
+        )
+        self.log_buf = proxy_app.LogBufferHandler(maxlen=100)
+        self.mgr = proxy_app.ProxyManager(self.cfg, log_buffer=self.log_buf)
+        self.mgr.reload_if_changed()
+        self.slugs = [ch["slug"] for ch in self.mgr.snapshot_channels()]
+        self.client = proxy_app.create_app(self.mgr).test_client()
+
+    def tearDown(self) -> None:
+        self.mgr.shutdown()
+        self.tmp.cleanup()
+
+    def test_vaapi_full_and_4k_downscale_and_http_reconnect_cmds(self) -> None:
+        cfg_default = proxy_app.Config()
+        cmd_full = proxy_app.build_ffmpeg_cmd(
+            "rtsp://10.0.0.1/4k",
+            Path("/tmp/hls/s1"),
+            cfg_default,
+            video_backend="vaapi_full",
+            session_gen=2,
+            start_number=42,
+        )
+        self.assertIn("-hwaccel", cmd_full)
+        self.assertEqual(cmd_full[cmd_full.index("-hwaccel") + 1], "vaapi")
+        self.assertEqual(cmd_full[cmd_full.index("-hwaccel_output_format") + 1], "vaapi")
+        self.assertEqual(
+            cmd_full[cmd_full.index("-vf") + 1],
+            "deinterlace_vaapi=auto=1,scale_vaapi=w=-2:h='min(ih,1080)':format=nv12",
+        )
+        self.assertEqual(cmd_full[cmd_full.index("-start_number") + 1], "42")
+
+        cmd_nodeint = proxy_app.build_ffmpeg_cmd(
+            "rtsp://10.0.0.1/4k",
+            Path("/tmp/hls/s2"),
+            cfg_default,
+            video_backend="vaapi_nodeint",
+        )
+        self.assertEqual(
+            cmd_nodeint[cmd_nodeint.index("-vf") + 1],
+            "scale_vaapi=w=-2:h='min(ih,1080)':format=nv12",
+        )
+
+        # Software path also caps 4K -> 1080p by default, and HTTP includes reconnect flags
+        cmd_http = proxy_app.build_ffmpeg_cmd(
+            "http://10.0.0.1/live.ts",
+            Path("/tmp/hls/s3"),
+            cfg_default,
+            video_backend="software",
+        )
+        self.assertIn("-reconnect", cmd_http)
+        self.assertIn("-reconnect_streamed", cmd_http)
+        self.assertIn("scale=-2:'min(ih,1080)'", cmd_http[cmd_http.index("-vf") + 1])
+
+        # FFMPEG_MAX_HEIGHT=0 keeps original resolution
+        cfg_orig = proxy_app.Config(ffmpeg_max_height=0, ffmpeg_deinterlace=False)
+        cmd_orig = proxy_app.build_ffmpeg_cmd("rtsp://10.0.0.1/4k", Path("/tmp/hls/s4"), cfg_orig, video_backend="vaapi_full")
+        self.assertEqual(cmd_orig[cmd_orig.index("-vf") + 1], "scale_vaapi=format=nv12")
+
+    def test_channel_normalization_auto_group_and_logo_metadata(self) -> None:
+        self.assertEqual(proxy_app.normalize_channel_name("CCTV-1高清"), "CCTV1")
+        self.assertEqual(proxy_app.normalize_channel_name("CCTV5+高清"), "CCTV5+")
+        self.assertEqual(proxy_app.normalize_channel_name("CCTV-14少儿高清"), "CCTV14")
+        self.assertEqual(proxy_app.normalize_channel_name("东方卫视4K"), "东方卫视")
+        self.assertEqual(proxy_app.normalize_channel_name("都市剧场HD"), "都市剧场")
+        self.assertEqual(proxy_app.normalize_channel_name("爱上4K(轮播频道)"), "爱上4K")
+
+        self.assertEqual(proxy_app.classify_channel_group("CCTV-1高清", "IPTV"), "央视频道")
+        self.assertEqual(proxy_app.classify_channel_group("东方卫视4K", "IPTV"), "4K频道")
+        self.assertEqual(proxy_app.classify_channel_group("重庆卫视高清", "IPTV"), "卫视频道")
+        self.assertEqual(proxy_app.classify_channel_group("重庆新闻高清", "IPTV"), "地方频道")
+        self.assertEqual(proxy_app.classify_channel_group("卡酷动画", ""), "少儿教育")
+        self.assertEqual(proxy_app.classify_channel_group("CHC家庭影院", "IPTV"), "影视特色")
+        self.assertEqual(proxy_app.classify_channel_group("爱电影(轮播频道)", "IPTV"), "轮播频道")
+        # Custom user groups are preserved untouched
+        self.assertEqual(proxy_app.classify_channel_group("爱电影(轮播频道)", "我的收藏"), "我的收藏")
+
+        # Verify generated /iptv.m3u applies auto-group and auto-logo
+        m3u_text = self.client.get("/iptv.m3u").get_data(as_text=True)
+        self.assertIn('group-title="央视频道"', m3u_text)
+        self.assertIn('group-title="4K频道"', m3u_text)
+        self.assertIn('group-title="地方频道"', m3u_text)
+        self.assertIn('group-title="我的收藏"', m3u_text)
+        self.assertIn('tvg-logo="https://live.fanmingming.com/tv/CCTV1.png"', m3u_text)
+
+    def test_epg_proxy_caches_gzip_xml_and_enhances_m3u_tvg_name_and_icon(self) -> None:
+        import gzip
+
+        sample_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<tv>\n"
+            '  <channel id="101">'
+            "<display-name>CCTV1</display-name>"
+            '<icon src="https://epg.example/icons/cctv1.png"/>'
+            "</channel>\n"
+            '  <channel id="102"><display-name>东方卫视</display-name></channel>\n'
+            '  <programme channel="101" start="20261230120000 +0800" stop="20261230130000 +0800">'
+            "<title>新闻30分</title></programme>\n"
+            "</tv>\n"
+        ).encode("utf-8")
+        sample_gz = gzip.compress(sample_xml)
+
+        class FakeHTTPResponse:
+            headers = {"Content-Encoding": "gzip"}
+
+            def __init__(self, data: bytes) -> None:
+                self._bio = io.BytesIO(data)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self) -> FakeHTTPResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeHTTPResponse(sample_gz)):
+            r_plain = self.client.get("/epg.xml")
+            self.assertEqual(r_plain.status_code, 200)
+            self.assertNotIn("Content-Encoding", r_plain.headers)
+            self.assertIn(b"<title>\xe6\x96\xb0\xe9\x97\xbb30\xe5\x88\x86</title>", r_plain.data)
+
+            r_gz = self.client.get("/epg.xml", headers={"Accept-Encoding": "gzip, deflate"})
+            self.assertEqual(r_gz.status_code, 200)
+            self.assertEqual(r_gz.headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(gzip.decompress(r_gz.data), sample_xml)
+
+        # Now /iptv.m3u picks up canonical EPG tvg-name ("CCTV1") and EPG icon while keeping display title "CCTV-1高清"
+        m3u_text = self.client.get("/iptv.m3u").get_data(as_text=True)
+        self.assertIn('tvg-name="CCTV1"', m3u_text)
+        self.assertIn('tvg-logo="https://epg.example/icons/cctv1.png"', m3u_text)
+        self.assertIn(",CCTV-1高清", m3u_text)
+        self.assertIn('tvg-name="东方卫视"', m3u_text)
+
+    def test_seamless_hls_continuity_and_channel_name_in_logs(self) -> None:
+        spawned_cmds: list[list[str]] = []
+        created_procs: list[FakePopen] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            spawned_cmds.append(cmd)
+            start_num = int(cmd[cmd.index("-start_number") + 1]) if "-start_number" in cmd else 0
+            seg_tpl = Path(cmd[cmd.index("-hls_segment_filename") + 1]).name
+            seg0 = seg_tpl.replace("%03d", f"{start_num:03d}")
+            seg1 = seg_tpl.replace("%03d", f"{start_num + 1:03d}")
+            body = (
+                f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
+                f"#EXT-X-MEDIA-SEQUENCE:{start_num}\n"
+                f"#EXTINF:2.0,\n{seg0}\n"
+                f"#EXTINF:2.0,\n{seg1}\n"
+            ).encode("utf-8")
+            p = FakePopen(cmd, create_playlist=True, playlist_body=body, segments={seg0: b"A", seg1: b"B"})
+            created_procs.append(p)
+            return p
+
+        with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+            with self.assertLogs("iptv", level="INFO") as cm:
+                r1 = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r1.status_code, 200)
+            self.assertNotIn(b"#EXT-X-DISCONTINUITY", r1.data)
+            self.assertNotIn("-start_number", spawned_cmds[0])
+            # Log includes human-readable channel name
+            self.assertTrue(any("CCTV-1高清" in line for line in cm.output))
+
+            # Simulate upstream RTSP drop mid-stream
+            created_procs[0].returncode = 1
+
+            # Next playlist request seamlessly restarts with monotonic start_number=2 and #EXT-X-DISCONTINUITY
+            r2 = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(spawned_cmds[1][spawned_cmds[1].index("-start_number") + 1], "2")
+            self.assertIn(b"#EXT-X-MEDIA-SEQUENCE:2", r2.data)
+            self.assertIn(b"#EXT-X-DISCONTINUITY-SEQUENCE:0", r2.data)
+            self.assertIn(b"#EXT-X-DISCONTINUITY\n#EXTINF:2.0,\nseg_2_002.ts", r2.data)
+
+            # Once seg_2_002.ts rolls off the sliding window, discontinuity-sequence increments to 1
+            playlist_path = created_procs[1].out_dir / "index.m3u8"
+            playlist_path.write_bytes(
+                b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
+                b"#EXT-X-MEDIA-SEQUENCE:3\n#EXTINF:2.0,\nseg_2_003.ts\n"
+            )
+            r3 = self.client.get(f"/{self.slugs[0]}/index.m3u8")
+            self.assertEqual(r3.status_code, 200)
+            self.assertIn(b"#EXT-X-DISCONTINUITY-SEQUENCE:1", r3.data)
+            self.assertNotIn(b"#EXT-X-DISCONTINUITY\n", r3.data)
+
+    def test_web_dashboard_and_ops_apis_never_leak_upstream_secrets(self) -> None:
+        # 1. Dashboard HTML is self-contained (zero external script/css CDN links)
+        r_dash = self.client.get("/")
+        self.assertEqual(r_dash.status_code, 200)
+        dash_html = r_dash.get_data(as_text=True)
+        self.assertIn("IPTV Proxy", dash_html)
+        self.assertNotIn("cdn.", dash_html.lower())
+        self.assertNotIn("SUPERSECRET", dash_html)
+
+        # 2. /api/channels never leaks raw upstream RTSP URL or AuthInfo
+        ch_json = self.client.get("/api/channels").get_json()
+        self.assertEqual(len(ch_json["channels"]), 4)
+        self.assertNotIn("SUPERSECRET", str(ch_json))
+        self.assertNotIn("rtsp://", str(ch_json))
+        self.assertEqual(ch_json["channels"][0]["group"], "央视频道")
+
+        # 3. Manual stop stream via POST /api/streams/<slug>/stop
+        with mock.patch("app.subprocess.Popen", side_effect=lambda cmd, **_kw: FakePopen(cmd, create_playlist=True)):
+            self.assertEqual(self.client.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+            st = self.client.get("/api/status").get_json()
+            self.assertEqual(st["streams"][self.slugs[0]]["name"], "CCTV-1高清")
+            self.assertEqual(st["streams"][self.slugs[0]]["group"], "央视频道")
+
+            stop_resp = self.client.post(f"/api/streams/{self.slugs[0]}/stop").get_json()
+            self.assertTrue(stop_resp["stopped"])
+            self.assertEqual(self.client.get("/api/status").get_json()["active_streams"], 0)
+
+        # 4. Probe API updates channel probe metadata
+        def fake_probe(url: str, _cfg: proxy_app.Config) -> proxy_app.ProbeResult:
+            if "ch1" in url:
+                return proxy_app.ProbeResult(
+                    can_copy_video=True,
+                    can_copy_audio=True,
+                    probed_at=time.monotonic(),
+                    ok=True,
+                    video_codec="h264",
+                    audio_codec="aac",
+                    width=1920,
+                    height=1080,
+                    latency_ms=120,
+                )
+            return proxy_app.ProbeResult(
+                can_copy_video=False,
+                can_copy_audio=False,
+                probed_at=time.monotonic(),
+                ok=False,
+                latency_ms=500,
+                error="Connection refused",
+            )
+
+        with mock.patch("iptv_proxy.manager.probe_stream", side_effect=fake_probe):
+            r_probe = self.client.post("/api/probe", json={"slugs": self.slugs[:2]})
+            self.assertEqual(r_probe.status_code, 200)
+            # Wait briefly for background probe thread to finish
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if not self.mgr.probe_status()["running"]:
+                    break
+                time.sleep(0.02)
+            job = self.mgr.probe_status()
+            self.assertEqual(job["completed"], 2)
+            self.assertEqual(job["ok"], 1)
+            self.assertEqual(job["failed"], 1)
+
+            chs_after = self.client.get("/api/channels").get_json()["channels"]
+            self.assertTrue(chs_after[0]["probe"]["ok"])
+            self.assertEqual(chs_after[0]["probe"]["height"], 1080)
+            self.assertFalse(chs_after[1]["probe"]["ok"])
+
+        # 5. Log buffer API masks secrets and filters by level
+        import logging
+
+        rec_info = logging.LogRecord("iptv", logging.INFO, "", 0, "Fetching rtsp://x/1?AuthInfo=MYSECRET&userid=u", (), None)
+        rec_warn = logging.LogRecord("iptv", logging.WARNING, "", 0, "Slow upstream response", (), None)
+        self.log_buf.emit(rec_info)
+        self.log_buf.emit(rec_warn)
+
+        logs_all = self.client.get("/api/logs?level=ALL&limit=50").get_json()["entries"]
+        self.assertEqual(len(logs_all), 2)
+        self.assertNotIn("MYSECRET", logs_all[0]["message"])
+        self.assertIn("AuthInfo=***", logs_all[0]["message"])
+
+        logs_warn = self.client.get("/api/logs?level=WARNING&limit=50").get_json()["entries"]
+        self.assertEqual(len(logs_warn), 1)
+        self.assertEqual(logs_warn[0]["level"], "WARNING")
 
 
 if __name__ == "__main__":

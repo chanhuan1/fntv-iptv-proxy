@@ -1,0 +1,732 @@
+from __future__ import annotations
+
+import html
+from typing import Any
+
+
+def render_dashboard_html(status: dict[str, Any]) -> str:
+    """Render a self-contained, zero-CDN responsive Web monitoring & ops dashboard."""
+    channels_count = html.escape(str(status.get("channels", 0)))
+    active_count = html.escape(str(status.get("active_streams", 0)))
+    hwaccel = html.escape(str(status.get("hwaccel", "software")))
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPTV Proxy 运维面板</title>
+<style>
+  :root {{
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface-2: #0b1220;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #0ea5e9;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --radius: 10px;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }}
+  .wrap {{ max-width: 1280px; margin: 0 auto; padding: 18px 16px 40px; }}
+  header {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 16px;
+  }}
+  .brand h1 {{ margin: 0; font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 8px; }}
+  .brand .sub {{ color: var(--muted); font-size: 12px; margin-top: 2px; }}
+  .toolbar {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }}
+  button, a.btn {{
+    appearance: none; border: 1px solid var(--border); background: var(--surface);
+    color: var(--text); padding: 6px 12px; border-radius: 7px; font-size: 13px;
+    cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    transition: background .15s, border-color .15s;
+  }}
+  button:hover, a.btn:hover {{ background: #273449; border-color: #475569; }}
+  button:disabled {{ opacity: .5; cursor: not-allowed; }}
+  button.primary {{ background: var(--accent-2); border-color: var(--accent-2); color: #fff; }}
+  button.primary:hover {{ background: #0284c7; }}
+  button.danger {{ border-color: rgba(239,68,68,.5); color: #fca5a5; }}
+  button.danger:hover {{ background: rgba(239,68,68,.18); }}
+  button.sm {{ padding: 4px 8px; font-size: 12px; }}
+
+  .cards {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px; margin-bottom: 18px;
+  }}
+  .card {{
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px;
+  }}
+  .card .label {{ color: var(--muted); font-size: 12px; margin-bottom: 6px; }}
+  .card .val {{ font-size: 22px; font-weight: 700; }}
+  .card .meta {{ color: var(--muted); font-size: 12px; margin-top: 6px; word-break: break-word; }}
+
+  section {{
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    margin-bottom: 16px; overflow: hidden;
+  }}
+  .sec-head {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border);
+  }}
+  .sec-head h2 {{ margin: 0; font-size: 15px; font-weight: 600; }}
+  .sec-body {{ padding: 12px 16px; }}
+
+  .controls {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }}
+  input[type="text"], select {{
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 10px; border-radius: 7px; font-size: 13px; outline: none;
+  }}
+  input[type="text"]:focus, select:focus {{ border-color: var(--accent); }}
+  input[type="text"] {{ min-width: 200px; flex: 1; max-width: 320px; }}
+
+  .table-wrap {{ overflow-x: auto; max-height: 460px; overflow-y: auto; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(51,65,85,.6); vertical-align: middle; }}
+  th {{ position: sticky; top: 0; background: var(--surface); color: var(--muted); font-weight: 600; z-index: 1; }}
+  tr:hover td {{ background: rgba(56,189,248,.05); }}
+
+  .badge {{
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(148,163,184,.16); color: var(--text); white-space: nowrap;
+  }}
+  .badge.ok {{ background: rgba(34,197,94,.18); color: #86efac; }}
+  .badge.warn {{ background: rgba(245,158,11,.18); color: #fcd34d; }}
+  .badge.err {{ background: rgba(239,68,68,.18); color: #fca5a5; }}
+  .badge.info {{ background: rgba(56,189,248,.18); color: #7dd3fc; }}
+
+  .ch-cell {{ display: flex; align-items: center; gap: 8px; }}
+  .ch-logo {{ width: 28px; height: 28px; object-fit: contain; border-radius: 4px; background: rgba(255,255,255,.06); flex-shrink: 0; }}
+  .slug {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+  .empty {{ color: var(--muted); text-align: center; padding: 20px 10px; }}
+
+  .probe-bar {{
+    display: none; align-items: center; gap: 10px; padding: 8px 12px; margin-bottom: 10px;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; font-size: 12px;
+  }}
+  .probe-bar.show {{ display: flex; flex-wrap: wrap; }}
+  .progress {{ flex: 1; min-width: 140px; height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; }}
+  .progress > span {{ display: block; height: 100%; background: var(--accent); width: 0%; transition: width .25s; }}
+
+  .log-box {{
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+    height: 280px; overflow-y: auto; padding: 10px 12px; white-space: pre-wrap; word-break: break-word;
+  }}
+  .log-line {{ padding: 1px 0; }}
+  .log-line.WARNING {{ color: #fcd34d; }}
+  .log-line.ERROR, .log-line.CRITICAL {{ color: #fca5a5; }}
+  .log-line.DEBUG {{ color: #94a3b8; }}
+
+  .toast {{
+    position: fixed; right: 16px; bottom: 16px; background: #0284c7; color: #fff;
+    padding: 9px 14px; border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none;
+    transition: opacity .2s; z-index: 99; box-shadow: 0 8px 24px rgba(0,0,0,.4);
+  }}
+  .toast.show {{ opacity: 1; }}
+  label.chk {{ display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; cursor: pointer; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>IPTV Proxy</h1>
+      <div class="sub" id="summary-line">{channels_count} channels, {active_count} active streams (hwaccel: {hwaccel})</div>
+    </div>
+    <div class="toolbar">
+      <button class="primary" id="btn-copy-m3u">复制 M3U 订阅地址</button>
+      <a class="btn" href="/iptv.m3u" target="_blank">/iptv.m3u</a>
+      <a class="btn" href="/epg.xml" target="_blank">/epg.xml</a>
+      <a class="btn" href="/health" target="_blank">/health</a>
+      <button id="btn-reload">重载 M3U</button>
+      <button id="btn-epg">刷新 EPG</button>
+      <label class="chk"><input type="checkbox" id="chk-auto" checked> 自动刷新(3s)</label>
+    </div>
+  </header>
+
+  <div class="cards">
+    <div class="card">
+      <div class="label">频道总数</div>
+      <div class="val" id="card-channels">{channels_count}</div>
+      <div class="meta" id="card-channels-meta">加载中...</div>
+    </div>
+    <div class="card">
+      <div class="label">实时转码流</div>
+      <div class="val" id="card-streams">{active_count}</div>
+      <div class="meta" id="card-streams-meta">-</div>
+    </div>
+    <div class="card">
+      <div class="label">硬件加速 / 分辨率上限</div>
+      <div class="val" id="card-hw">{hwaccel}</div>
+      <div class="meta" id="card-hw-meta">-</div>
+    </div>
+    <div class="card">
+      <div class="label">本地 EPG 缓存</div>
+      <div class="val" id="card-epg">-</div>
+      <div class="meta" id="card-epg-meta">-</div>
+    </div>
+  </div>
+
+  <section>
+    <div class="sec-head">
+      <h2>实时活跃流</h2>
+      <span class="slug" id="streams-updated"></span>
+    </div>
+    <div class="sec-body">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>频道</th>
+              <th>分组</th>
+              <th>视频 / 音频</th>
+              <th>状态</th>
+              <th>运行 / 空闲</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="streams-body">
+            <tr><td colspan="6" class="empty">当前没有正在播放的频道</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>频道列表与测活</h2>
+      <div class="toolbar">
+        <button class="sm" id="btn-probe-filtered">检测当前筛选</button>
+        <button class="sm primary" id="btn-probe-all">全量测活</button>
+        <button class="sm danger" id="btn-probe-cancel" disabled>停止测活</button>
+      </div>
+    </div>
+    <div class="sec-body">
+      <div class="probe-bar" id="probe-bar">
+        <span id="probe-text">测活中...</span>
+        <div class="progress"><span id="probe-fill"></span></div>
+      </div>
+      <div class="controls">
+        <input type="text" id="ch-search" placeholder="搜索频道名 / 分组 / slug...">
+        <select id="ch-group"><option value="">全部分组</option></select>
+        <select id="ch-probe-filter">
+          <option value="">全部状态</option>
+          <option value="ok">仅可用</option>
+          <option value="fail">仅失效</option>
+          <option value="untested">未检测</option>
+        </select>
+        <span class="slug" id="ch-count-label"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>频道</th>
+              <th>分组</th>
+              <th>EPG 名称</th>
+              <th>测活结果</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="channels-body">
+            <tr><td colspan="5" class="empty">正在加载频道列表...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <h2>实时日志（最近记录）</h2>
+      <div class="toolbar">
+        <select id="log-level">
+          <option value="ALL">全部级别</option>
+          <option value="INFO">INFO+</option>
+          <option value="WARNING">WARNING+</option>
+          <option value="ERROR">ERROR</option>
+        </select>
+        <input type="text" id="log-filter" placeholder="过滤日志关键字..." style="min-width:160px;max-width:220px;">
+        <label class="chk"><input type="checkbox" id="chk-log-tail" checked> 跟随底部</label>
+      </div>
+    </div>
+    <div class="sec-body">
+      <div class="log-box" id="log-box">正在加载日志...</div>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function() {{
+  const state = {{
+    channels: [],
+    status: null,
+    logs: [],
+    timer: null,
+  }};
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {{
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 2200);
+  }}
+
+  async function copyText(text, label) {{
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        await navigator.clipboard.writeText(text);
+      }} else {{
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }}
+      showToast("已复制" + label);
+    }} catch (e) {{
+      showToast("复制失败，请手动复制");
+    }}
+  }}
+
+  function fmtDur(sec) {{
+    sec = Math.max(0, Math.round(sec || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return h + "h" + m + "m" + s + "s";
+    if (m > 0) return m + "m" + s + "s";
+    return s + "s";
+  }}
+
+  function fmtTime(epoch) {{
+    if (!epoch) return "未更新";
+    const d = new Date(epoch * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + "-" + pad(d.getMonth()+1) + "-" + pad(d.getDate()) + " " +
+           pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }}
+
+  function makeBadge(text, cls) {{
+    const span = document.createElement("span");
+    span.className = "badge" + (cls ? " " + cls : "");
+    span.textContent = text;
+    return span;
+  }}
+
+  async function fetchJson(url, opts) {{
+    const r = await fetch(url, opts);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.json();
+  }}
+
+  function renderStatus(st) {{
+    state.status = st;
+    $("summary-line").textContent =
+      st.channels + " channels, " + st.active_streams + " active streams (hwaccel: " + st.hwaccel + ")";
+    $("card-channels").textContent = String(st.channels);
+    $("card-streams").textContent = st.active_streams + " / " + st.max_concurrent;
+    $("card-streams-meta").textContent = st.active_streams > 0 ? "正在按需转码输出 HLS" : "当前空闲，按需启动";
+
+    const hwLabelMap = {{
+      vaapi_full: "VAAPI 全硬解+硬编",
+      vaapi: "VAAPI 硬编",
+      software: "CPU 软编",
+    }};
+    $("card-hw").textContent = hwLabelMap[st.hwaccel] || st.hwaccel;
+    $("card-hw-meta").textContent = st.max_height > 0
+      ? "4K/超高分辨率自动限制 ≤" + st.max_height + "p"
+      : "保持源分辨率";
+
+    const epg = st.epg || {{}};
+    if (!epg.enabled) {{
+      $("card-epg").textContent = "已关闭";
+      $("card-epg-meta").textContent = "EPG_PROXY=false";
+    }} else if (epg.cached) {{
+      $("card-epg").textContent = epg.channels_indexed + " 频道";
+      $("card-epg-meta").textContent = epg.size_kb + " KB · " + fmtTime(epg.updated_at);
+    }} else {{
+      $("card-epg").textContent = epg.error ? "拉取失败" : "等待拉取";
+      $("card-epg-meta").textContent = epg.error || (epg.source_url || "未配置 EPG_URL");
+    }}
+
+    const job = st.probe_job || {{}};
+    const bar = $("probe-bar");
+    const showBar = job.running || (job.total > 0 && job.completed > 0);
+    bar.classList.toggle("show", !!showBar);
+    $("btn-probe-cancel").disabled = !job.running;
+    $("btn-probe-all").disabled = !!job.running;
+    $("btn-probe-filtered").disabled = !!job.running;
+    if (showBar) {{
+      const pct = job.total > 0 ? Math.round((job.completed / job.total) * 100) : 0;
+      $("probe-fill").style.width = pct + "%";
+      $("probe-text").textContent = (job.running ? "测活进行中: " : (job.cancelled ? "测活已取消: " : "最近测活完成: ")) +
+        job.completed + "/" + job.total + "（可用 " + job.ok + " · 失效 " + job.failed + "）";
+    }}
+
+    const tbody = $("streams-body");
+    tbody.textContent = "";
+    const entries = Object.entries(st.streams || {{}});
+    if (entries.length === 0) {{
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "empty";
+      td.textContent = "当前没有正在播放的频道";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }} else {{
+      for (const [slug, info] of entries) {{
+        const tr = document.createElement("tr");
+
+        const tdName = document.createElement("td");
+        const title = document.createElement("div");
+        title.textContent = info.name || slug;
+        title.style.fontWeight = "600";
+        const sub = document.createElement("div");
+        sub.className = "slug";
+        sub.textContent = slug;
+        tdName.appendChild(title);
+        tdName.appendChild(sub);
+        if (info.stderr_tail && info.stderr_tail.length > 0) {{
+          const errDiv = document.createElement("div");
+          errDiv.className = "slug";
+          errDiv.style.color = "#fcd34d";
+          errDiv.textContent = "ffmpeg: " + info.stderr_tail[info.stderr_tail.length - 1];
+          tdName.appendChild(errDiv);
+        }}
+        tr.appendChild(tdName);
+
+        const tdGroup = document.createElement("td");
+        tdGroup.appendChild(makeBadge(info.group || "-", ""));
+        tr.appendChild(tdGroup);
+
+        const tdCodec = document.createElement("td");
+        tdCodec.appendChild(makeBadge(info.video + " / " + info.audio, "info"));
+        tr.appendChild(tdCodec);
+
+        const tdReady = document.createElement("td");
+        tdReady.appendChild(makeBadge(info.ready ? "播放中" : "启动中", info.ready ? "ok" : "warn"));
+        tr.appendChild(tdReady);
+
+        const tdTime = document.createElement("td");
+        tdTime.textContent = fmtDur(info.uptime_s) + " / 空闲 " + fmtDur(info.idle_s);
+        tr.appendChild(tdTime);
+
+        const tdAct = document.createElement("td");
+        const stopBtn = document.createElement("button");
+        stopBtn.className = "sm danger";
+        stopBtn.textContent = "停止";
+        stopBtn.onclick = async () => {{
+          stopBtn.disabled = true;
+          try {{
+            await fetchJson("/api/streams/" + encodeURIComponent(slug) + "/stop", {{ method: "POST" }});
+            showToast("已停止 " + (info.name || slug));
+            refreshAll();
+          }} catch (e) {{
+            showToast("停止失败");
+            stopBtn.disabled = false;
+          }}
+        }};
+        tdAct.appendChild(stopBtn);
+        tr.appendChild(tdAct);
+
+        tbody.appendChild(tr);
+      }}
+    }}
+    $("streams-updated").textContent = "更新于 " + fmtTime(Date.now() / 1000);
+  }}
+
+  function getFilteredChannels() {{
+    const q = $("ch-search").value.trim().toLowerCase();
+    const grp = $("ch-group").value;
+    const pf = $("ch-probe-filter").value;
+    return state.channels.filter((ch) => {{
+      if (grp && ch.group !== grp) return false;
+      if (pf === "ok" && !(ch.probe && ch.probe.ok)) return false;
+      if (pf === "fail" && !(ch.probe && !ch.probe.ok)) return false;
+      if (pf === "untested" && ch.probe) return false;
+      if (q) {{
+        const hay = (ch.name + " " + ch.slug + " " + ch.group + " " + ch.tvg_name).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }}
+      return true;
+    }});
+  }}
+
+  function renderChannels() {{
+    let okCount = 0, failCount = 0;
+    const groups = new Map();
+    for (const ch of state.channels) {{
+      groups.set(ch.group || "未分组", (groups.get(ch.group || "未分组") || 0) + 1);
+      if (ch.probe) {{
+        if (ch.probe.ok) okCount++;
+        else failCount++;
+      }}
+    }}
+    $("card-channels-meta").textContent =
+      groups.size + " 个分组" + (okCount + failCount > 0 ? " · 测活 可用 " + okCount + " / 失效 " + failCount : "");
+
+    const sel = $("ch-group");
+    const curVal = sel.value;
+    sel.textContent = "";
+    const optAll = document.createElement("option");
+    optAll.value = "";
+    optAll.textContent = "全部分组 (" + state.channels.length + ")";
+    sel.appendChild(optAll);
+    for (const [g, cnt] of groups.entries()) {{
+      const o = document.createElement("option");
+      o.value = g;
+      o.textContent = g + " (" + cnt + ")";
+      sel.appendChild(o);
+    }}
+    if ([...sel.options].some((o) => o.value === curVal)) sel.value = curVal;
+
+    const list = getFilteredChannels();
+    $("ch-count-label").textContent = "显示 " + list.length + " / " + state.channels.length;
+
+    const tbody = $("channels-body");
+    tbody.textContent = "";
+    if (list.length === 0) {{
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty";
+      td.textContent = "没有匹配的频道";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }}
+
+    for (const ch of list) {{
+      const tr = document.createElement("tr");
+
+      const tdCh = document.createElement("td");
+      const box = document.createElement("div");
+      box.className = "ch-cell";
+      if (ch.tvg_logo && /^https?:\\/\\//i.test(ch.tvg_logo)) {{
+        const img = document.createElement("img");
+        img.className = "ch-logo";
+        img.src = ch.tvg_logo;
+        img.alt = "";
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        img.onerror = () => {{ img.style.display = "none"; }};
+        box.appendChild(img);
+      }}
+      const txt = document.createElement("div");
+      const nm = document.createElement("div");
+      nm.textContent = ch.name;
+      nm.style.fontWeight = ch.active ? "700" : "500";
+      if (ch.active) {{
+        nm.appendChild(document.createTextNode(" "));
+        nm.appendChild(makeBadge("播放中", "ok"));
+      }}
+      const sl = document.createElement("div");
+      sl.className = "slug";
+      sl.textContent = ch.slug;
+      txt.appendChild(nm);
+      txt.appendChild(sl);
+      box.appendChild(txt);
+      tdCh.appendChild(box);
+      tr.appendChild(tdCh);
+
+      const tdGrp = document.createElement("td");
+      tdGrp.appendChild(makeBadge(ch.group || "-", ""));
+      tr.appendChild(tdGrp);
+
+      const tdEpg = document.createElement("td");
+      tdEpg.className = "slug";
+      tdEpg.textContent = ch.tvg_name || "-";
+      tr.appendChild(tdEpg);
+
+      const tdProbe = document.createElement("td");
+      if (!ch.probe) {{
+        tdProbe.appendChild(makeBadge("未检测", ""));
+      }} else if (ch.probe.ok) {{
+        const res = ch.probe.height ? (ch.probe.height + "p ") : "";
+        const vc = ch.probe.video_codec || "?";
+        const ac = ch.probe.audio_codec || "?";
+        const ms = ch.probe.latency_ms ? (" " + ch.probe.latency_ms + "ms") : "";
+        tdProbe.appendChild(makeBadge(res + vc + "/" + ac + ms, "ok"));
+      }} else {{
+        const b = makeBadge("失效", "err");
+        b.title = ch.probe.error || "不可用";
+        tdProbe.appendChild(b);
+        if (ch.probe.error) {{
+          const errTxt = document.createElement("div");
+          errTxt.className = "slug";
+          errTxt.style.color = "#fca5a5";
+          errTxt.textContent = ch.probe.error.slice(0, 60);
+          tdProbe.appendChild(errTxt);
+        }}
+      }}
+      tr.appendChild(tdProbe);
+
+      const tdAct = document.createElement("td");
+      const wrapBtn = document.createElement("div");
+      wrapBtn.className = "toolbar";
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "sm";
+      copyBtn.textContent = "复制链接";
+      copyBtn.onclick = () => copyText(ch.hls_url, " " + ch.name + " 播放链接");
+      const probeBtn = document.createElement("button");
+      probeBtn.className = "sm";
+      probeBtn.textContent = "测活";
+      probeBtn.onclick = async () => {{
+        try {{
+          await fetchJson("/api/probe", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ slugs: [ch.slug] }}),
+          }});
+          showToast("已开始检测 " + ch.name);
+          setTimeout(refreshAll, 500);
+        }} catch (e) {{
+          showToast("启动测活失败");
+        }}
+      }};
+      wrapBtn.appendChild(copyBtn);
+      wrapBtn.appendChild(probeBtn);
+      tdAct.appendChild(wrapBtn);
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    }}
+  }}
+
+  function renderLogs() {{
+    const q = $("log-filter").value.trim().toLowerCase();
+    const box = $("log-box");
+    const wasBottom = Math.abs(box.scrollHeight - box.clientHeight - box.scrollTop) < 30;
+    box.textContent = "";
+    const filtered = q
+      ? state.logs.filter((e) => (e.ts + " " + e.level + " " + e.message).toLowerCase().includes(q))
+      : state.logs;
+
+    if (filtered.length === 0) {{
+      box.textContent = "暂无匹配的日志";
+      return;
+    }}
+    const frag = document.createDocumentFragment();
+    for (const e of filtered) {{
+      const div = document.createElement("div");
+      div.className = "log-line " + e.level;
+      div.textContent = e.ts + " " + e.level + " " + e.message;
+      frag.appendChild(div);
+    }}
+    box.appendChild(frag);
+    if ($("chk-log-tail").checked && wasBottom) {{
+      box.scrollTop = box.scrollHeight;
+    }}
+  }}
+
+  async function refreshAll() {{
+    try {{
+      const lvl = $("log-level").value;
+      const [st, chResp, logResp] = await Promise.all([
+        fetchJson("/api/status"),
+        fetchJson("/api/channels"),
+        fetchJson("/api/logs?level=" + encodeURIComponent(lvl) + "&limit=200"),
+      ]);
+      renderStatus(st);
+      state.channels = chResp.channels || [];
+      renderChannels();
+      state.logs = logResp.entries || [];
+      renderLogs();
+    }} catch (e) {{
+      // Keep UI responsive if transient error occurs
+    }}
+  }}
+
+  $("btn-copy-m3u").onclick = () => copyText(window.location.origin + "/iptv.m3u", " M3U 订阅地址");
+  $("btn-reload").onclick = async () => {{
+    try {{
+      const r = await fetchJson("/api/reload", {{ method: "POST" }});
+      showToast("M3U 已重载：" + r.channels + " 个频道");
+      refreshAll();
+    }} catch (e) {{ showToast("重载失败"); }}
+  }};
+  $("btn-epg").onclick = async () => {{
+    $("btn-epg").disabled = true;
+    try {{
+      const r = await fetchJson("/api/epg/refresh", {{ method: "POST" }});
+      showToast(r.ok ? "EPG 刷新成功" : "EPG 刷新失败");
+      refreshAll();
+    }} catch (e) {{ showToast("EPG 刷新失败"); }}
+    finally {{ $("btn-epg").disabled = false; }}
+  }};
+  $("btn-probe-all").onclick = async () => {{
+    try {{
+      await fetchJson("/api/probe", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{}}),
+      }});
+      showToast("已启动全量低并发测活");
+      refreshAll();
+    }} catch (e) {{ showToast("启动测活失败"); }}
+  }};
+  $("btn-probe-filtered").onclick = async () => {{
+    const slugs = getFilteredChannels().map((c) => c.slug);
+    if (!slugs.length) {{ showToast("当前筛选结果为空"); return; }}
+    try {{
+      await fetchJson("/api/probe", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ slugs }}),
+      }});
+      showToast("已启动 " + slugs.length + " 个频道测活");
+      refreshAll();
+    }} catch (e) {{ showToast("启动测活失败"); }}
+  }};
+  $("btn-probe-cancel").onclick = async () => {{
+    try {{
+      await fetchJson("/api/probe/cancel", {{ method: "POST" }});
+      showToast("正在取消测活");
+      refreshAll();
+    }} catch (e) {{ showToast("取消失败"); }}
+  }};
+
+  $("ch-search").addEventListener("input", renderChannels);
+  $("ch-group").addEventListener("change", renderChannels);
+  $("ch-probe-filter").addEventListener("change", renderChannels);
+  $("log-level").addEventListener("change", refreshAll);
+  $("log-filter").addEventListener("input", renderLogs);
+
+  function schedule() {{
+    clearInterval(state.timer);
+    if ($("chk-auto").checked) {{
+      state.timer = setInterval(refreshAll, 3000);
+    }}
+  }}
+  $("chk-auto").addEventListener("change", schedule);
+
+  refreshAll();
+  schedule();
+}})();
+</script>
+</body>
+</html>"""

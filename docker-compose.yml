@@ -18,6 +18,8 @@ services:
       - M3U_PATH=/config/iptv_channels.m3u
       # Performance & transcoding options (uncomment as needed):
       # - FFMPEG_HWACCEL=auto          # auto | vaapi | none
+      # - FFMPEG_HWDECODE=auto         # auto | vaapi | none (full GPU decode+encode when VAAPI active)
+      # - FFMPEG_MAX_HEIGHT=1080       # auto-downscale 4K/UHD to 1080p (0 to keep original resolution)
       # - FFMPEG_VIDEO_MODE=transcode  # transcode | copy | auto (auto probes & copies H.264)
       # - FFMPEG_AUDIO_MODE=transcode  # transcode | copy | auto (auto probes & copies AAC)
       # - FFMPEG_PRESET=superfast      # ultrafast | superfast | veryfast
@@ -27,12 +29,20 @@ services:
       # - FFMPEG_BUFSIZE=12000k
       # - FFMPEG_THREADS=2
       # - FFMPEG_DEINTERLACE=true
-      # - FFMPEG_SCALE=                # e.g. 1280:-2 for 720p WAN downscaling
+      # - FFMPEG_SCALE=                # e.g. 1280:-2 (overrides FFMPEG_MAX_HEIGHT)
       # - MAX_CONCURRENT=3
       # - IDLE_TIMEOUT=30
       # - WAITRESS_THREADS=32
       # - PORT=18888
+      # Channel enhancement & local EPG proxy (all enabled by default):
+      # - AUTO_GROUP=true              # auto-group generic/ungrouped channels (4K/央视/卫视/地方/少儿教育/影视特色/轮播)
+      # - AUTO_LOGO=true               # auto-fill missing tvg-logo from EPG or LOGO_URL_TEMPLATE
+      # - LOGO_URL_TEMPLATE=https://live.fanmingming.com/tv/{name}.png
+      # - EPG_PROXY=true               # cache & serve upstream EPG locally at /epg.xml
+      # - EPG_CACHE_TTL=21600          # EPG refresh interval in seconds (6h)
       # - EPG_URL=http://epg.51zmt.top:8000/e.xml
+      # - PROBE_CONCURRENCY=2          # low-concurrency limit for Web UI channel health checks
+      # - LOG_BUFFER_SIZE=300          # in-memory log lines kept for Web UI
       # - PUBLIC_BASE_URL=
     volumes:
       - ./config:/config:ro
