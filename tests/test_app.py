@@ -1104,7 +1104,7 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
         self.assertIn('group-title="4K频道"', m3u_text)
         self.assertIn('group-title="地方频道"', m3u_text)
         self.assertIn('group-title="我的收藏"', m3u_text)
-        self.assertIn('tvg-logo="https://live.fanmingming.com/tv/CCTV1.png"', m3u_text)
+        self.assertIn('tvg-logo="https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/CCTV1.png"', m3u_text)
 
     def test_epg_proxy_caches_gzip_xml_and_enhances_m3u_tvg_name_and_icon(self) -> None:
         import gzip
@@ -1155,6 +1155,15 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
         self.assertIn('tvg-logo="https://epg.example/icons/cctv1.png"', m3u_text)
         self.assertIn(",CCTV-1高清", m3u_text)
         self.assertIn('tvg-name="东方卫视"', m3u_text)
+
+        # When EPG_OPTIMIZE_TVG_NAME=false, original tvg-name is preserved while EPG icon still applies
+        meta_no_opt = proxy_app.resolve_channel_metadata(
+            {"name": "CCTV-1高清", "extras": {"tvg-id": "1", "tvg-name": "CCTV-1高清"}},
+            epg_lookup=self.mgr.epg.lookup_channel,
+            optimize_tvg_name=False,
+        )
+        self.assertEqual(meta_no_opt["tvg-name"], "CCTV-1高清")
+        self.assertEqual(meta_no_opt["tvg-logo"], "https://epg.example/icons/cctv1.png")
 
     def test_seamless_hls_continuity_and_channel_name_in_logs(self) -> None:
         spawned_cmds: list[list[str]] = []

@@ -409,6 +409,7 @@ class ProxyManager:
             auto_logo=self.cfg.auto_logo,
             logo_url_template=self.cfg.logo_url_template,
             epg_lookup=self.epg.lookup_channel if self.cfg.epg_proxy else None,
+            optimize_tvg_name=self.cfg.epg_optimize_tvg_name,
         ).encode("utf-8")
         with self._lock:
             if len(self._m3u_render_cache) >= 32:
@@ -436,6 +437,7 @@ class ProxyManager:
                 auto_logo=self.cfg.auto_logo,
                 logo_url_template=self.cfg.logo_url_template,
                 epg_lookup=epg_lookup,
+                optimize_tvg_name=self.cfg.epg_optimize_tvg_name,
             )
             probe = probes.get(ch["url"])
             result.append({

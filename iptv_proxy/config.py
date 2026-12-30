@@ -9,7 +9,7 @@ import re
 log = logging.getLogger("iptv")
 
 DEFAULT_EPG_URL = "http://epg.51zmt.top:8000/e.xml"
-DEFAULT_LOGO_URL_TEMPLATE = "https://live.fanmingming.com/tv/{name}.png"
+DEFAULT_LOGO_URL_TEMPLATE = "https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/{name}.png"
 DEFAULT_M3U_CANDIDATES = ("/config/iptv_channels.m3u", "iptv_channels.m3u")
 SUPPORTED_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://", "rtp://", "udp://")
 VALID_HWACCEL_MODES = ("auto", "vaapi", "none")
@@ -96,6 +96,7 @@ class Config:
     dead_source_cooldown: float = 5.0
     epg_url: str | None = None
     epg_proxy: bool = True
+    epg_optimize_tvg_name: bool = True
     epg_cache_ttl: float = 21600.0
     auto_group: bool = True
     auto_logo: bool = True
@@ -184,6 +185,7 @@ class Config:
             dead_source_cooldown=env_float("DEAD_SOURCE_COOLDOWN", 5.0, min_value=0.0),
             epg_url=epg_url,
             epg_proxy=env_bool("EPG_PROXY", True),
+            epg_optimize_tvg_name=env_bool("EPG_OPTIMIZE_TVG_NAME", True),
             epg_cache_ttl=env_float("EPG_CACHE_TTL", 21600.0, min_value=300.0),
             auto_group=env_bool("AUTO_GROUP", True),
             auto_logo=env_bool("AUTO_LOGO", True),

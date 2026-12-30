@@ -243,6 +243,7 @@ def resolve_channel_metadata(
     auto_logo: bool = True,
     logo_url_template: str = DEFAULT_LOGO_URL_TEMPLATE,
     epg_lookup: Callable[[str, str], tuple[str | None, str | None]] | None = None,
+    optimize_tvg_name: bool = True,
 ) -> dict[str, str]:
     """Return effective (tvg-id, tvg-name, tvg-logo, group-title) for a channel without mutating source."""
     ext = ch.get("extras") or {}
@@ -259,9 +260,7 @@ def resolve_channel_metadata(
     if epg_lookup is not None:
         epg_name, epg_icon = epg_lookup(raw_tvg_name, name)
 
-    effective_tvg_name = epg_name or raw_tvg_name
-    if not effective_tvg_name and raw_tvg_name:
-        effective_tvg_name = raw_tvg_name
+    effective_tvg_name = (epg_name or raw_tvg_name) if optimize_tvg_name else raw_tvg_name
 
     effective_logo = raw_logo
     if not effective_logo and auto_logo:
@@ -364,6 +363,7 @@ def generate_proxy_m3u(
     auto_logo: bool = False,
     logo_url_template: str = DEFAULT_LOGO_URL_TEMPLATE,
     epg_lookup: Callable[[str, str], tuple[str | None, str | None]] | None = None,
+    optimize_tvg_name: bool = True,
 ) -> str:
     """Generate a standards-compliant M3U pointing to this proxy's HLS endpoints."""
     if epg_url:
@@ -380,6 +380,7 @@ def generate_proxy_m3u(
                 auto_logo=auto_logo,
                 logo_url_template=logo_url_template,
                 epg_lookup=epg_lookup,
+                optimize_tvg_name=optimize_tvg_name,
             )
         else:
             ext = ch.get("extras") or {}

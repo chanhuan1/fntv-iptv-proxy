@@ -199,10 +199,11 @@ docker logs -f fntv-iptv-proxy
 | `DEAD_SOURCE_COOLDOWN` | `5` | 死源失败冷却时间（秒，`0` 为关闭） |
 | `EPG_URL` | 透传或 `http://epg.51zmt.top:8000/e.xml` | 强制指定上游 EPG 地址；设为空字符串 `""` 可关闭 EPG |
 | `EPG_PROXY` | `true` | 开启本地 `/epg.xml` 缓存代理（支持 `.xml`/`.xml.gz` 并优化 `tvg-name` 匹配） |
+| `EPG_OPTIMIZE_TVG_NAME` | `true` | 按 EPG 规范化 `tvg-name` 以提升节目单匹配（飞牛会将同 `tvg-name` 的高清/标清合并为多线路；设为 `false` 保持各自独立频道） |
 | `EPG_CACHE_TTL` | `21600` | 本地 EPG 缓存刷新间隔（秒，默认 6 小时，最小 `300`） |
 | `AUTO_GROUP` | `true` | 对缺失或通用分组（如 `IPTV`）自动按 4K/央视/卫视/地方/少儿教育/影视特色/轮播 分类 |
 | `AUTO_LOGO` | `true` | 自动补全缺失的 `tvg-logo`（优先取 EPG `<icon>`，否则使用 `LOGO_URL_TEMPLATE`） |
-| `LOGO_URL_TEMPLATE` | `https://live.fanmingming.com/tv/{name}.png` | 自动台标 URL 模板（含 `{name}` 占位符，留空关闭模板回退） |
+| `LOGO_URL_TEMPLATE` | `https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/{name}.png` | 自动台标 URL 模板（含 `{name}` 占位符，留空关闭模板回退） |
 | `PUBLIC_BASE_URL` | 自动识别 | 固定 `/iptv.m3u` 中的访问域名/地址（如 `https://tv.example.com`） |
 | `FFMPEG_HWACCEL` | `auto` | 硬件加速：`auto`（检测到 `/dev/dri` 自动启用 VAAPI，失败自动降级）/ `vaapi` / `none` |
 | `FFMPEG_HWDECODE` | `auto` | 硬件解码：`auto`（VAAPI 启用时全链路硬解+硬编，异常源自动回退 CPU 解码）/ `vaapi` / `none` |

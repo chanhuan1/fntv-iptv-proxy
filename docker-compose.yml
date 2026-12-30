@@ -37,8 +37,9 @@ services:
       # Channel enhancement & local EPG proxy (all enabled by default):
       # - AUTO_GROUP=true              # auto-group generic/ungrouped channels (4K/央视/卫视/地方/少儿教育/影视特色/轮播)
       # - AUTO_LOGO=true               # auto-fill missing tvg-logo from EPG or LOGO_URL_TEMPLATE
-      # - LOGO_URL_TEMPLATE=https://live.fanmingming.com/tv/{name}.png
+      # - LOGO_URL_TEMPLATE=https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/{name}.png
       # - EPG_PROXY=true               # cache & serve upstream EPG locally at /epg.xml
+      # - EPG_OPTIMIZE_TVG_NAME=true   # normalize tvg-name to EPG display-name (set false to prevent player multi-line merging)
       # - EPG_CACHE_TTL=21600          # EPG refresh interval in seconds (6h)
       # - EPG_URL=http://epg.51zmt.top:8000/e.xml
       # - PROBE_CONCURRENCY=2          # low-concurrency limit for Web UI channel health checks
