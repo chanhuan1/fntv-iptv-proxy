@@ -1924,6 +1924,153 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
         finally:
             mgr_reloaded.shutdown()
 
+    def test_admin_auth_login_lockout_escalation_and_player_bypass(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ADMIN_PASSWORD": "  MySecret#123  ",
+                "ADMIN_SESSION_TTL": "3600",
+                "ADMIN_MAX_ATTEMPTS": "3",
+                "ADMIN_LOCKOUT_SECONDS": "600",
+            },
+            clear=True,
+        ):
+            cfg_env = proxy_app.Config.from_env()
+        self.assertEqual(cfg_env.admin_password, "  MySecret#123  ")
+        self.assertEqual(cfg_env.admin_session_ttl, 3600.0)
+        self.assertEqual(cfg_env.admin_max_attempts, 3)
+        self.assertEqual(cfg_env.admin_lockout_seconds, 600.0)
+
+        with mock.patch.dict(os.environ, {"ADMIN_PASSWORD": "   "}, clear=True):
+            self.assertEqual(proxy_app.Config.from_env().admin_password, "")
+
+        cfg_auth = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            hls_dir=self.root / "hls_auth",
+            ffmpeg_hwaccel="none",
+            admin_password="Secret#2026",
+            admin_max_attempts=3,
+            admin_lockout_seconds=600.0,
+            wait_playlist_timeout=0.6,
+        )
+        mgr_auth = proxy_app.ProxyManager(cfg_auth)
+        mgr_auth.reload_if_changed()
+        app_auth = proxy_app.create_app(mgr_auth)
+        auth_mgr = app_auth.config["ADMIN_AUTH"]
+        client_a = app_auth.test_client()
+        client_b = app_auth.test_client()
+
+        try:
+            # Unauthenticated dashboard redirects to /login; /login renders login page
+            r_root = client_a.get("/")
+            self.assertEqual(r_root.status_code, 302)
+            self.assertTrue(r_root.headers["Location"].endswith("/login"))
+
+            r_login_page = client_a.get("/login")
+            self.assertEqual(r_login_page.status_code, 200)
+            self.assertIn("IPTV Proxy 后台登录", r_login_page.get_data(as_text=True))
+
+            # Management APIs blocked with 401 when unauthenticated
+            for method, path in (
+                ("GET", "/api/status"),
+                ("GET", "/api/channels"),
+                ("GET", "/api/logs"),
+                ("POST", "/api/settings"),
+                ("POST", "/api/reload"),
+                ("POST", f"/api/streams/{self.slugs[0]}/stop"),
+            ):
+                resp = client_a.open(path, method=method, json={})
+                self.assertEqual(resp.status_code, 401, msg=f"expected 401 for {method} {path}")
+                self.assertTrue(resp.get_json()["auth_required"])
+
+            # /health returns minimal ok payload when unauthenticated (no stream/client leak)
+            h_anon = client_a.get("/health")
+            self.assertEqual(h_anon.status_code, 200)
+            self.assertEqual(h_anon.get_json(), {"status": "ok"})
+
+            # IPTV playback & subscription endpoints stay accessible without admin login
+            self.assertEqual(client_a.get("/iptv.m3u").status_code, 200)
+            with mock.patch("app.subprocess.Popen", side_effect=lambda cmd, **_kw: FakePopen(cmd, create_playlist=True)):
+                self.assertEqual(client_a.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+
+            ip_a = {"X-Real-IP": "10.1.1.1"}
+            ip_b = {"X-Real-IP": "10.2.2.2"}
+
+            # 3 wrong passwords -> 10 minute (600s) lockout
+            r1 = client_a.post("/api/login", json={"password": "bad1"}, headers=ip_a)
+            self.assertEqual(r1.status_code, 401)
+            self.assertEqual(r1.get_json()["attempts_remaining"], 2)
+            self.assertFalse(r1.get_json()["locked"])
+
+            r2 = client_a.post("/api/login", json={"password": "bad2"}, headers=ip_a)
+            self.assertEqual(r2.status_code, 401)
+            self.assertEqual(r2.get_json()["attempts_remaining"], 1)
+
+            r3 = client_a.post("/api/login", json={"password": "bad3"}, headers=ip_a)
+            self.assertEqual(r3.status_code, 429)
+            b3 = r3.get_json()
+            self.assertTrue(b3["locked"])
+            self.assertEqual(b3["lockout_level"], 1)
+            self.assertGreaterEqual(b3["retry_after"], 595)
+            self.assertLessEqual(b3["retry_after"], 600)
+            self.assertIn("Retry-After", r3.headers)
+
+            # During lockout, even the correct password from the locked IP is rejected with 429
+            r_during = client_a.post("/api/login", json={"password": "Secret#2026"}, headers=ip_a)
+            self.assertEqual(r_during.status_code, 429)
+
+            # Another IP is unaffected by IP A's lockout and can log in (with Secure cookie under HTTPS)
+            r_b_ok = client_b.post(
+                "/api/login",
+                json={"password": "Secret#2026"},
+                headers={**ip_b, "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_b_ok.status_code, 200)
+            set_cookie_b = r_b_ok.headers.get("Set-Cookie", "")
+            self.assertIn("HttpOnly", set_cookie_b)
+            self.assertIn("SameSite=Lax", set_cookie_b)
+            self.assertIn("Secure", set_cookie_b)
+
+            # Simulate first 10m lockout expiring, then 3 more wrong attempts -> escalates to 20m (1200s)!
+            with auth_mgr._lock:
+                auth_mgr._attempts["10.1.1.1"].locked_until = time.monotonic() - 1.0
+
+            self.assertEqual(client_a.post("/api/login", json={"password": "x1"}, headers=ip_a).status_code, 401)
+            self.assertEqual(client_a.post("/api/login", json={"password": "x2"}, headers=ip_a).status_code, 401)
+            r6 = client_a.post("/api/login", json={"password": "x3"}, headers=ip_a)
+            self.assertEqual(r6.status_code, 429)
+            b6 = r6.get_json()
+            self.assertEqual(b6["lockout_level"], 2)
+            self.assertGreaterEqual(b6["retry_after"], 1195)
+            self.assertLessEqual(b6["retry_after"], 1200)
+
+            # Expire 20m lockout -> correct password succeeds, resets lockout level, and grants dashboard/API access
+            with auth_mgr._lock:
+                auth_mgr._attempts["10.1.1.1"].locked_until = time.monotonic() - 1.0
+
+            r_ok = client_a.post("/api/login", json={"password": "Secret#2026"}, headers=ip_a)
+            self.assertEqual(r_ok.status_code, 200)
+            set_cookie_a = r_ok.headers.get("Set-Cookie", "")
+            self.assertIn("HttpOnly", set_cookie_a)
+            self.assertNotIn("Secure", set_cookie_a)
+            raw_token = set_cookie_a.split("iptv_admin_session=", 1)[1].split(";", 1)[0]
+
+            self.assertEqual(auth_mgr.lockout_status("10.1.1.1")["lockout_level"], 0)
+            r_dash = client_a.get("/")
+            self.assertEqual(r_dash.status_code, 200)
+            self.assertIn("退出登录", r_dash.get_data(as_text=True))
+            self.assertEqual(client_a.get("/api/status").status_code, 200)
+            self.assertIn("streams", client_a.get("/health").get_json())
+
+            # Logout revokes session server-side so replaying the old cookie is rejected
+            self.assertEqual(client_a.post("/api/logout").status_code, 200)
+            self.assertEqual(client_a.get("/api/status").status_code, 401)
+            client_replay = app_auth.test_client()
+            client_replay.set_cookie("iptv_admin_session", raw_token)
+            self.assertEqual(client_replay.get("/api/status").status_code, 401)
+        finally:
+            mgr_auth.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

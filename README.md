@@ -146,6 +146,7 @@ http://NAS_IP:18888/iptv.m3u
 
 直接访问 `http://NAS_IP:18888/` 即可打开内置运维看板（纯本地零外部 CDN 依赖）：
 
+- **后台密码登录与防爆破锁定（可选）**：设置 `ADMIN_PASSWORD` 后自动保护 `/` 面板与 `/api/*` 管理接口，每连续 3 次密码错误锁定 10 分钟（再次连续错 3 次递增延长 10 分钟，登录成功清零）；不影响飞牛影视的 `/iptv.m3u`、`/epg.xml`、HLS 播放与 Docker `/health` 检查
 - **播放防抖预设切换（自动持久化）**：提供「均衡防抖 / 弱网省流 / 内网极速」三档极简预设一键切换，点击后自动持久化到 `/config/settings.json` 并无缝平滑重启当前活跃流；若容器以 `:ro` 只读挂载则自动降级内存生效并提示
 - **系统与实时活跃流监控**：顶部实时展示系统 CPU、进程/容器内存、HLS tmpfs 缓存与总出站带宽；每路流展示中文频道名、帧率（fps）、转码速度（speed）、实际输出码率（Mbps）、单路 CPU/内存占用、假死自愈次数、当前观看客户端 IP 及一键手动停止
 - **最近观看记录**：内存中自动记录近期播放过的频道、客户端 IP、编码/码率、观看时长与流量，支持一键清空
@@ -195,6 +196,10 @@ docker logs -f fntv-iptv-proxy
 |------|--------|------|
 | `M3U_PATH` | 自动检测 | M3U 路径；未设置时依次查找 `/config/iptv_channels.m3u`、`iptv_channels.m3u` |
 | `SETTINGS_PATH` | M3U 同目录 `settings.json` | Web 面板运行时设置持久化路径（目录只读时自动降级内存生效） |
+| `ADMIN_PASSWORD` | 空（不开启） | Web 运维面板与 `/api/*` 管理密码；设置后需登录访问（不影响 `/iptv.m3u`、`/epg.xml`、HLS 播放与 `/health`） |
+| `ADMIN_SESSION_TTL` | `604800` | 后台登录会话有效期（秒，默认 7 天，最小 `300`） |
+| `ADMIN_MAX_ATTEMPTS` | `3` | 触发锁定的连续密码错误次数（`1`–`20`） |
+| `ADMIN_LOCKOUT_SECONDS` | `600` | 每轮连续错误触发的锁定时长（秒，默认 10 分钟；连续多轮递增延长 10 分钟，登录成功清零） |
 | `PLAYBACK_PROFILE` | `balanced`（自定义参数时为 `env`） | 播放防抖预设：`balanced`（均衡防抖）/ `stable_wan`（弱网省流）/ `fast_lan`（内网极速）/ `env` |
 | `PORT` | `18888` | 监听端口 |
 | `IDLE_TIMEOUT` | `30` | 频道空闲超时时间（秒，最小 `5`） |

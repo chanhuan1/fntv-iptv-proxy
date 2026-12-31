@@ -16,6 +16,13 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - M3U_PATH=/config/iptv_channels.m3u
+      # Admin Web UI login password (leave unset/empty to disable login).
+      # Locks client IP for 10 min after 3 consecutive wrong passwords (+10 min per repeat round).
+      # Does NOT block /iptv.m3u, /epg.xml, HLS streams, or Docker /health checks.
+      # - ADMIN_PASSWORD=change-me-strong-password
+      # - ADMIN_SESSION_TTL=604800     # login session lifetime in seconds (default 7 days)
+      # - ADMIN_MAX_ATTEMPTS=3         # wrong passwords before lockout
+      # - ADMIN_LOCKOUT_SECONDS=600    # lockout duration per 3-failure round (10 minutes)
       # Performance & transcoding options (uncomment as needed):
       # - PLAYBACK_PROFILE=balanced    # balanced | stable_wan | fast_lan | env
       # - FFMPEG_HWACCEL=auto          # auto | vaapi | none

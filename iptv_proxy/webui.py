@@ -4,12 +4,245 @@ import html
 from typing import Any
 
 
-def render_dashboard_html(status: dict[str, Any]) -> str:
+def render_login_html(
+    lockout_info: dict[str, Any] | None = None,
+    *,
+    max_attempts: int = 3,
+    lockout_minutes: int = 10,
+) -> str:
+    """Render a self-contained, zero-CDN responsive login page for the admin dashboard."""
+    info = lockout_info or {}
+    init_retry = max(0, int(info.get("retry_after") or 0))
+    init_locked = "true" if info.get("locked") and init_retry > 0 else "false"
+    max_att = max(1, int(max_attempts))
+    lock_min = max(1, int(lockout_minutes))
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 - IPTV Proxy 运维面板</title>
+<style>
+  :root {{
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface-2: #0b1220;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #0ea5e9;
+    --warn: #f59e0b;
+    --err: #ef4444;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+  }}
+  .box {{
+    width: 100%;
+    max-width: 390px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 26px 24px 22px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.45);
+  }}
+  h1 {{ margin: 0 0 6px; font-size: 20px; font-weight: 700; }}
+  .sub {{ margin: 0 0 20px; color: var(--muted); font-size: 13px; }}
+  label {{ display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }}
+  .pw-row {{ display: flex; gap: 8px; margin-bottom: 14px; }}
+  input[type="password"], input[type="text"] {{
+    flex: 1;
+    width: 100%;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 14px;
+    outline: none;
+  }}
+  input:focus {{ border-color: var(--accent); }}
+  button {{
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 14px;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, opacity .15s;
+  }}
+  button:hover:not(:disabled) {{ background: #273449; }}
+  button:disabled {{ opacity: .55; cursor: not-allowed; }}
+  button.primary {{
+    width: 100%;
+    background: var(--accent-2);
+    border-color: var(--accent-2);
+    color: #fff;
+    font-weight: 600;
+    padding: 10px 14px;
+  }}
+  button.primary:hover:not(:disabled) {{ background: #0284c7; }}
+  .msg {{
+    display: none;
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    line-height: 1.45;
+  }}
+  .msg.show {{ display: block; }}
+  .msg.err {{ background: rgba(239,68,68,.15); border: 1px solid rgba(239,68,68,.45); color: #fecaca; }}
+  .msg.warn {{ background: rgba(245,158,11,.15); border: 1px solid rgba(245,158,11,.45); color: #fde68a; }}
+  .hint {{
+    margin-top: 14px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>IPTV Proxy 后台登录</h1>
+  <p class="sub">请输入管理密码进入运维面板</p>
+  <div class="msg" id="msg"></div>
+  <form id="login-form" autocomplete="off">
+    <label for="pw">管理密码</label>
+    <div class="pw-row">
+      <input type="password" id="pw" name="password" placeholder="输入管理密码" required autofocus>
+      <button type="button" id="btn-eye" title="显示/隐藏密码">显示</button>
+    </div>
+    <button type="submit" class="primary" id="btn-submit">登录</button>
+  </form>
+  <div class="hint">
+    安全策略：每连续 {max_att} 次密码错误将锁定 {lock_min} 分钟（再次连续错误将递增延长 {lock_min} 分钟）。直播订阅与播放不受影响。
+  </div>
+</div>
+<script>
+(function() {{
+  const form = document.getElementById("login-form");
+  const pwInput = document.getElementById("pw");
+  const submitBtn = document.getElementById("btn-submit");
+  const eyeBtn = document.getElementById("btn-eye");
+  const msgEl = document.getElementById("msg");
+  let lockTimer = null;
+  let lockLeft = {init_retry};
+
+  function fmtCountdown(sec) {{
+    sec = Math.max(0, Math.ceil(sec));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? (h + ":" + pad(m) + ":" + pad(s)) : (pad(m) + ":" + pad(s));
+  }}
+
+  function showMsg(text, type) {{
+    msgEl.textContent = text;
+    msgEl.className = "msg show " + type;
+  }}
+
+  function clearMsg() {{
+    msgEl.className = "msg";
+    msgEl.textContent = "";
+  }}
+
+  function startLockout(seconds, baseMsg) {{
+    clearInterval(lockTimer);
+    lockLeft = Math.max(1, Math.ceil(seconds));
+    const tick = () => {{
+      if (lockLeft <= 0) {{
+        clearInterval(lockTimer);
+        lockTimer = null;
+        submitBtn.disabled = false;
+        pwInput.disabled = false;
+        submitBtn.textContent = "登录";
+        showMsg("锁定已解除，请重新输入管理密码", "warn");
+        pwInput.focus();
+        return;
+      }}
+      submitBtn.disabled = true;
+      pwInput.disabled = true;
+      submitBtn.textContent = "已锁定 (" + fmtCountdown(lockLeft) + ")";
+      showMsg((baseMsg ? (baseMsg + " · ") : "登录已临时锁定 · ") + "剩余 " + fmtCountdown(lockLeft), "warn");
+      lockLeft -= 1;
+    }};
+    tick();
+    lockTimer = setInterval(tick, 1000);
+  }}
+
+  eyeBtn.onclick = () => {{
+    const isPw = pwInput.type === "password";
+    pwInput.type = isPw ? "text" : "password";
+    eyeBtn.textContent = isPw ? "隐藏" : "显示";
+    pwInput.focus();
+  }};
+
+  form.addEventListener("submit", async (e) => {{
+    e.preventDefault();
+    if (lockTimer) return;
+    const pw = pwInput.value;
+    if (!pw) return;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "验证中...";
+    clearMsg();
+    try {{
+      const r = await fetch("/api/login", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ password: pw }}),
+      }});
+      const data = await r.json().catch(() => ({{}}));
+      if (r.ok && data.ok) {{
+        window.location.replace("/");
+        return;
+      }}
+      pwInput.value = "";
+      if (r.status === 429 && data.retry_after > 0) {{
+        startLockout(data.retry_after, data.error || "密码错误次数过多，已锁定");
+      }} else {{
+        submitBtn.disabled = false;
+        submitBtn.textContent = "登录";
+        showMsg(data.error || "密码错误，请重试", "err");
+        pwInput.focus();
+      }}
+    }} catch (err) {{
+      submitBtn.disabled = false;
+      submitBtn.textContent = "登录";
+      showMsg("网络错误，无法连接服务", "err");
+    }}
+  }});
+
+  if ({init_locked} && lockLeft > 0) {{
+    startLockout(lockLeft, "密码错误次数过多，已锁定");
+  }}
+}})();
+</script>
+</body>
+</html>"""
+
+
+def render_dashboard_html(status: dict[str, Any], *, auth_enabled: bool = False) -> str:
     """Render a self-contained, zero-CDN responsive Web monitoring & ops dashboard."""
     channels_count = html.escape(str(status.get("channels", 0)))
     active_count = html.escape(str(status.get("active_streams", 0)))
     hwaccel = html.escape(str(status.get("hwaccel", "software")))
     merge_checked = " checked" if status.get("epg_optimize_tvg_name", True) else ""
+    logout_btn_html = '\n      <button class="danger" id="btn-logout">退出登录</button>' if auth_enabled else ""
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -198,7 +431,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
         <input type="checkbox" id="chk-merge-lines"{merge_checked}>
         <span>合并同名线路</span>
       </label>
-      <label class="chk"><input type="checkbox" id="chk-auto" checked> 自动刷新(3s)</label>
+      <label class="chk"><input type="checkbox" id="chk-auto" checked> 自动刷新(3s)</label>{logout_btn_html}
     </div>
   </header>
 
@@ -441,6 +674,10 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
 
   async function fetchJson(url, opts) {{
     const r = await fetch(url, opts);
+    if (r.status === 401) {{
+      window.location.replace("/login");
+      throw new Error("Unauthorized");
+    }}
     if (!r.ok) throw new Error("HTTP " + r.status);
     return await r.json();
   }}
@@ -1109,6 +1346,16 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     }}
   }});
   $("btn-preset-env").onclick = () => selectPlaybackProfile("env", "环境变量默认");
+  const logoutBtn = $("btn-logout");
+  if (logoutBtn) {{
+    logoutBtn.onclick = async () => {{
+      logoutBtn.disabled = true;
+      try {{
+        await fetch("/api/logout", {{ method: "POST" }});
+      }} catch (e) {{}}
+      window.location.replace("/login");
+    }};
+  }}
   $("btn-probe-all").onclick = async () => {{
     try {{
       const r = await fetchJson("/api/probe", {{

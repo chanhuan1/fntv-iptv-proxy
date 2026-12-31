@@ -10,8 +10,10 @@ import sys
 import threading
 from typing import Any, BinaryIO
 
-from flask import Flask, Response, abort, jsonify, request
+from flask import Flask, Response, abort, jsonify, redirect, request
 from waitress import create_server
+
+from iptv_proxy.auth import AdminAuthManager
 
 from iptv_proxy.config import (
     Config,
@@ -57,13 +59,15 @@ from iptv_proxy.transcoder import (
     mask_url_secrets,
     probe_stream,
 )
-from iptv_proxy.webui import render_dashboard_html
+from iptv_proxy.webui import render_dashboard_html, render_login_html
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SEGMENT_RE = re.compile(r"^seg_(?:\d+_)?\d+\.ts$")
 _FORWARDED_PROTO_RE = re.compile(r"(?:^|[;,\s])proto=(https?)(?:[;,\s]|$)", re.IGNORECASE)
+_SESSION_COOKIE_NAME = "iptv_admin_session"
 
 __all__ = [
+    "AdminAuthManager",
     "Config",
     "DEFAULT_EPG_URL",
     "DEFAULT_LOGO_URL_TEMPLATE",
@@ -202,8 +206,37 @@ def _no_cache_headers() -> dict[str, str]:
 
 def create_app(manager: ProxyManager | None = None) -> Flask:
     mgr = manager or ProxyManager()
+    auth = AdminAuthManager(
+        mgr.cfg.admin_password,
+        session_ttl=mgr.cfg.admin_session_ttl,
+        max_attempts=mgr.cfg.admin_max_attempts,
+        lockout_seconds=mgr.cfg.admin_lockout_seconds,
+    )
     flask_app = Flask(__name__)
     flask_app.config["PROXY_MANAGER"] = mgr
+    flask_app.config["ADMIN_AUTH"] = auth
+
+    def _is_authenticated() -> bool:
+        if not auth.enabled:
+            return True
+        return auth.verify_session(request.cookies.get(_SESSION_COOKIE_NAME))
+
+    @flask_app.before_request
+    def _enforce_admin_auth() -> Response | None:
+        if not auth.enabled:
+            return None
+        path = request.path
+        if path in {"/api/login", "/api/logout", "/api/auth/status"}:
+            return None
+        if path.startswith("/api/"):
+            if not _is_authenticated():
+                return Response(
+                    jsonify({"ok": False, "error": "Authentication required", "auth_required": True}).get_data(),
+                    status=401,
+                    mimetype="application/json",
+                    headers={"Cache-Control": "no-store"},
+                )
+        return None
 
     @flask_app.route("/<slug>/<filename>", methods=["GET", "HEAD", "OPTIONS"])
     def serve_file(slug: str, filename: str) -> Response:
@@ -316,7 +349,115 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
 
     @flask_app.route("/health")
     def health() -> Response:
+        if auth.enabled and not _is_authenticated():
+            return jsonify({"status": "ok"})
         return jsonify(mgr.health_status())
+
+    @flask_app.route("/login")
+    def login_page() -> Response:
+        if not auth.enabled or _is_authenticated():
+            return redirect("/", code=302)
+        lock_info = auth.lockout_status(get_client_ip())
+        html_body = render_login_html(
+            lock_info,
+            max_attempts=auth.max_attempts,
+            lockout_minutes=max(1, int(round(auth.lockout_seconds / 60.0))),
+        )
+        return Response(
+            html_body,
+            status=200,
+            mimetype="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @flask_app.route("/api/auth/status")
+    def api_auth_status() -> Response:
+        lock_info = auth.lockout_status(get_client_ip()) if auth.enabled else {
+            "locked": False,
+            "retry_after": 0,
+            "attempts_remaining": auth.max_attempts,
+            "lockout_level": 0,
+        }
+        return jsonify({
+            "auth_enabled": auth.enabled,
+            "authenticated": _is_authenticated(),
+            **lock_info,
+        })
+
+    @flask_app.route("/api/login", methods=["POST"])
+    def api_login() -> Response:
+        if not auth.enabled:
+            return jsonify({"ok": True, "auth_enabled": False})
+
+        payload = request.get_json(silent=True)
+        if isinstance(payload, dict):
+            password = payload.get("password", "")
+        else:
+            password = request.form.get("password", "")
+        if not isinstance(password, str):
+            password = ""
+
+        client_ip = get_client_ip()
+        res = auth.authenticate(password, client_ip)
+        if res["ok"]:
+            log.info("Admin login succeeded from %s", client_ip or "unknown")
+            resp = jsonify({"ok": True})
+            resp.headers["Cache-Control"] = "no-store"
+            is_https = get_base_url(mgr.cfg).startswith("https://")
+            resp.set_cookie(
+                _SESSION_COOKIE_NAME,
+                res["token"],
+                max_age=res["max_age"],
+                httponly=True,
+                secure=is_https,
+                samesite="Lax",
+                path="/",
+            )
+            return resp
+
+        status_code = int(res["status_code"])
+        if status_code == 429:
+            log.warning(
+                "Admin login locked for %s (level=%d, retry_after=%ds)",
+                client_ip or "unknown",
+                res["lockout_level"],
+                res["retry_after"],
+            )
+        else:
+            log.warning(
+                "Admin login failed from %s (%d attempt(s) remaining)",
+                client_ip or "unknown",
+                res["attempts_remaining"],
+            )
+        resp = jsonify({
+            "ok": False,
+            "error": res["error"],
+            "locked": res["locked"],
+            "retry_after": res["retry_after"],
+            "attempts_remaining": res["attempts_remaining"],
+            "lockout_level": res["lockout_level"],
+        })
+        resp.status_code = status_code
+        resp.headers["Cache-Control"] = "no-store"
+        if res["retry_after"] > 0:
+            resp.headers["Retry-After"] = str(res["retry_after"])
+        return resp
+
+    @flask_app.route("/api/logout", methods=["POST"])
+    def api_logout() -> Response:
+        auth.revoke_session(request.cookies.get(_SESSION_COOKIE_NAME))
+        resp = jsonify({"ok": True})
+        resp.headers["Cache-Control"] = "no-store"
+        resp.set_cookie(
+            _SESSION_COOKIE_NAME,
+            "",
+            max_age=0,
+            httponly=True,
+            secure=get_base_url(mgr.cfg).startswith("https://"),
+            samesite="Lax",
+            path="/",
+        )
+        return resp
 
     @flask_app.route("/api/status")
     def api_status() -> Response:
@@ -423,9 +564,18 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
 
     @flask_app.route("/")
     def index() -> Response:
+        if auth.enabled and not _is_authenticated():
+            resp = redirect("/login", code=302)
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         mgr.reload_if_changed(force=True)
         status = mgr.health_status()
-        return Response(render_dashboard_html(status), status=200, mimetype="text/html; charset=utf-8")
+        return Response(
+            render_dashboard_html(status, auth_enabled=auth.enabled),
+            status=200,
+            mimetype="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"} if auth.enabled else None,
+        )
 
     return flask_app
 
@@ -491,11 +641,12 @@ def main() -> None:
     channels_count = len(manager.snapshot_channels())
     eff_cfg = manager.effective_config()
     log.info(
-        "Starting IPTV Proxy — %d channels (profile=%s, max_concurrent=%d, idle_timeout=%.0fs, threads=%d, "
+        "Starting IPTV Proxy — %d channels (profile=%s, admin_auth=%s, max_concurrent=%d, idle_timeout=%.0fs, threads=%d, "
         "hwaccel=%s, max_height=%d, hls=%ds/%ds/ready=%d, stall=%.0fs, video=%s, audio=%s, "
         "epg_proxy=%s, auto_group=%s, auto_logo=%s)",
         channels_count,
         manager.playback_profile,
+        "enabled" if cfg.admin_password else "disabled",
         cfg.max_concurrent,
         cfg.idle_timeout,
         cfg.waitress_threads,

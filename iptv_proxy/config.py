@@ -152,6 +152,10 @@ def env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
 class Config:
     m3u_path: str | None = None
     settings_path: str | None = None
+    admin_password: str = ""
+    admin_session_ttl: float = 604800.0
+    admin_max_attempts: int = 3
+    admin_lockout_seconds: float = 600.0
     playback_profile: str = "env"
     has_custom_playback_env: bool = False
     hls_dir: Path = Path("/tmp/hls")
@@ -232,6 +236,13 @@ class Config:
         raw_settings = os.getenv("SETTINGS_PATH")
         settings_path = raw_settings.strip() if raw_settings and raw_settings.strip() else None
 
+        # Keep exact admin password characters (do not strip intentional leading/trailing spaces unless all whitespace)
+        raw_admin_pw = os.getenv("ADMIN_PASSWORD") or ""
+        admin_password = raw_admin_pw if raw_admin_pw.strip() else ""
+        admin_session_ttl = env_float("ADMIN_SESSION_TTL", 604800.0, min_value=300.0)
+        admin_max_attempts = env_int("ADMIN_MAX_ATTEMPTS", 3, min_value=1, max_value=20)
+        admin_lockout_seconds = env_float("ADMIN_LOCKOUT_SECONDS", 600.0, min_value=10.0)
+
         raw_profile = os.getenv("PLAYBACK_PROFILE")
         has_custom_playback_env = any(os.getenv(k) is not None for k in _PLAYBACK_OVERRIDE_ENV_VARS)
         if raw_profile is not None and raw_profile.strip():
@@ -311,6 +322,10 @@ class Config:
         return cls(
             m3u_path=m3u_path,
             settings_path=settings_path,
+            admin_password=admin_password,
+            admin_session_ttl=admin_session_ttl,
+            admin_max_attempts=admin_max_attempts,
+            admin_lockout_seconds=admin_lockout_seconds,
             playback_profile=playback_profile,
             has_custom_playback_env=has_custom_playback_env,
             hls_dir=hls_dir,
