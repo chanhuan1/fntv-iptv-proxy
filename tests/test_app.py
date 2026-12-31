@@ -331,7 +331,11 @@ class TestFFmpegCommandBuilder(unittest.TestCase):
     def test_rtsp_cmd_flags(self) -> None:
         cfg = proxy_app.Config(ffmpeg_scale="1280:-2")
         cmd = proxy_app.build_ffmpeg_cmd("rtsp://10.0.0.1/live", Path("/tmp/hls/s1"), cfg, session_gen=7)
-        self.assertNotIn("-fflags", cmd)
+        self.assertIn("-fflags", cmd)
+        self.assertEqual(cmd[cmd.index("-fflags") + 1], "+discardcorrupt")
+        self.assertNotIn("+nobuffer", cmd)
+        self.assertIn("-thread_queue_size", cmd)
+        self.assertEqual(cmd[cmd.index("-thread_queue_size") + 1], "512")
         self.assertIn("-rtsp_transport", cmd)
         self.assertIn("-timeout", cmd)
         self.assertNotIn("-rw_timeout", cmd)
@@ -345,7 +349,7 @@ class TestFFmpegCommandBuilder(unittest.TestCase):
         self.assertIn("-force_key_frames", cmd)
         self.assertEqual(
             cmd[cmd.index("-force_key_frames") + 1],
-            "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+if(eq(n_forced,1),1,2)))",
+            "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+if(eq(n_forced,1),1,3)))",
         )
         self.assertIn("-ac", cmd)
         self.assertEqual(cmd[cmd.index("-ac") + 1], "2")
@@ -376,6 +380,8 @@ class TestFFmpegCommandBuilder(unittest.TestCase):
         self.assertIn("format=nv12,hwupload", cmd[cmd.index("-vf") + 1])
         self.assertIn("-rc_mode", cmd)
         self.assertEqual(cmd[cmd.index("-rc_mode") + 1], "VBR")
+        self.assertEqual(cmd[cmd.index("-b:v") + 1], "3000k")
+        self.assertEqual(cmd[cmd.index("-maxrate") + 1], "5000k")
         self.assertIn("-bf", cmd)
         for sw_only in ("-preset", "-crf", "-pix_fmt", "-tune"):
             self.assertNotIn(sw_only, cmd)
@@ -1092,6 +1098,10 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
         )
         self.assertIn("-reconnect", cmd_http)
         self.assertIn("-reconnect_streamed", cmd_http)
+        self.assertIn("-reconnect_on_network_error", cmd_http)
+        self.assertEqual(cmd_http[cmd_http.index("-reconnect_on_network_error") + 1], "1")
+        self.assertIn("-reconnect_on_http_error", cmd_http)
+        self.assertEqual(cmd_http[cmd_http.index("-reconnect_on_http_error") + 1], "429,5xx")
         self.assertIn("scale=-2:'min(ih,1080)'", cmd_http[cmd_http.index("-vf") + 1])
 
         # FFMPEG_MAX_HEIGHT=0 keeps original resolution
@@ -1645,6 +1655,274 @@ class TestEnhancementsAndOpsAPIs(unittest.TestCase):
                 t.join(timeout=2.0)
 
         self.assertEqual(errors, [])
+
+    def test_playback_profiles_and_vaapi_bitrate_derivation(self) -> None:
+        self.assertEqual(proxy_app.derive_vaapi_bitrate("6000k"), "3600k")
+        self.assertEqual(proxy_app.derive_vaapi_bitrate("6M"), "3600k")
+        self.assertEqual(proxy_app.derive_vaapi_bitrate("200k"), "200k")
+        self.assertEqual(proxy_app.derive_vaapi_bitrate("6000k", "2500k"), "2500k")
+        # Explicit target exceeding maxrate is safely clamped to maxrate
+        self.assertEqual(proxy_app.derive_vaapi_bitrate("3000k", "5000k"), "3000k")
+        self.assertEqual(proxy_app.derive_vaapi_bitrate("custom"), "custom")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cfg_def = proxy_app.Config.from_env()
+        self.assertEqual(cfg_def.playback_profile, "balanced")
+        self.assertFalse(cfg_def.has_custom_playback_env)
+        self.assertEqual(cfg_def.hls_time, 3)
+        self.assertEqual(cfg_def.hls_ready_segments, 2)
+        self.assertEqual(cfg_def.ffmpeg_vaapi_bitrate, "3600k")
+        self.assertEqual(cfg_def.stall_timeout, 12.0)
+
+        with mock.patch.dict(os.environ, {"HLS_TIME": "4", "FFMPEG_MAXRATE": "4500k"}, clear=True):
+            cfg_custom = proxy_app.Config.from_env()
+        self.assertEqual(cfg_custom.playback_profile, "env")
+        self.assertTrue(cfg_custom.has_custom_playback_env)
+        self.assertEqual(cfg_custom.hls_time, 4)
+        self.assertEqual(cfg_custom.ffmpeg_maxrate, "4500k")
+        self.assertEqual(cfg_custom.ffmpeg_vaapi_bitrate, "")
+
+        with mock.patch.dict(os.environ, {"PLAYBACK_PROFILE": "stable_wan"}, clear=True):
+            cfg_wan = proxy_app.Config.from_env()
+        self.assertEqual(cfg_wan.playback_profile, "stable_wan")
+        self.assertEqual(cfg_wan.ffmpeg_max_height, 720)
+        self.assertEqual(cfg_wan.ffmpeg_maxrate, "3000k")
+        self.assertEqual(cfg_wan.ffmpeg_vaapi_bitrate, "2000k")
+        self.assertEqual(cfg_wan.hls_time, 4)
+        self.assertEqual(cfg_wan.hls_ready_segments, 3)
+        self.assertEqual(cfg_wan.stall_timeout, 16.0)
+
+    def test_copy_mode_long_gop_becomes_ready_on_single_long_segment(self) -> None:
+        cfg_copy = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            hls_dir=self.root / "hls_copy",
+            ffmpeg_video_mode="copy",
+            ffmpeg_hwaccel="none",
+            hls_time=3,
+            hls_ready_segments=2,
+            wait_playlist_timeout=0.6,
+        )
+        mgr_copy = proxy_app.ProxyManager(cfg_copy)
+        mgr_copy.reload_if_changed()
+        client_copy = proxy_app.create_app(mgr_copy).test_client()
+
+        long_gop_pl = (
+            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n"
+            b"#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.5,\nseg_1_000.ts\n"
+        )
+        try:
+            with mock.patch(
+                "app.subprocess.Popen",
+                side_effect=lambda cmd, **_kw: FakePopen(
+                    cmd,
+                    create_playlist=True,
+                    playlist_body=long_gop_pl,
+                    segments={"seg_1_000.ts": b"LONG_GOP_TS"},
+                ),
+            ):
+                r = client_copy.get(f"/{self.slugs[0]}/index.m3u8")
+                self.assertEqual(r.status_code, 200)
+                self.assertIn(b"seg_1_000.ts", r.data)
+        finally:
+            mgr_copy.shutdown()
+
+    def test_stall_watchdog_seamless_restart_segment_retention_and_retry_cap(self) -> None:
+        cfg_wd = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            hls_dir=self.root / "hls_wd",
+            ffmpeg_hwaccel="none",
+            stall_timeout=4.0,
+            segment_retention_s=20.0,
+            dead_source_cooldown=5.0,
+            wait_playlist_timeout=0.6,
+        )
+        mgr_wd = proxy_app.ProxyManager(cfg_wd)
+        mgr_wd.reload_if_changed()
+        client_wd = proxy_app.create_app(mgr_wd).test_client()
+        spawned: list[FakePopen] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            start_num = int(cmd[cmd.index("-start_number") + 1]) if "-start_number" in cmd else 0
+            seg_tpl = Path(cmd[cmd.index("-hls_segment_filename") + 1]).name
+            seg0 = seg_tpl.replace("%03d", f"{start_num:03d}")
+            seg1 = seg_tpl.replace("%03d", f"{start_num + 1:03d}")
+            body = (
+                f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n"
+                f"#EXT-X-MEDIA-SEQUENCE:{start_num}\n"
+                f"#EXTINF:1.0,\n{seg0}\n"
+                f"#EXTINF:3.0,\n{seg1}\n"
+            ).encode("utf-8")
+            p = FakePopen(
+                cmd,
+                create_playlist=True,
+                playlist_body=body,
+                segments={seg0: f"GEN{len(spawned) + 1}_0".encode(), seg1: f"GEN{len(spawned) + 1}_1".encode()},
+            )
+            spawned.append(p)
+            return p
+
+        try:
+            with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+                r1 = client_wd.get(f"/{self.slugs[0]}/index.m3u8", headers={"X-Real-IP": "192.168.1.99"})
+                self.assertEqual(r1.status_code, 200)
+                s1 = mgr_wd._procs[self.slugs[0]]
+
+                # Appending a new segment while MEDIA-SEQUENCE stays 0 counts as healthy progress (no false stall!)
+                s1.last_playlist_progress_at = time.monotonic() - 10.0
+                (s1.out_dir / "seg_1_002.ts").write_bytes(b"GEN1_2")
+                (s1.out_dir / "index.m3u8").write_bytes(
+                    b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n"
+                    b"#EXT-X-MEDIA-SEQUENCE:0\n"
+                    b"#EXTINF:1.0,\nseg_1_000.ts\n"
+                    b"#EXTINF:3.0,\nseg_1_001.ts\n"
+                    b"#EXTINF:3.0,\nseg_1_002.ts\n"
+                )
+                self.assertEqual(mgr_wd.check_stalled_streams(), 0)
+                self.assertEqual(len(spawned), 1)
+
+                # Now stall without any new segment for > stall_timeout -> triggers seamless restart!
+                s1.last_playlist_progress_at = time.monotonic() - 10.0
+                self.assertEqual(mgr_wd.check_stalled_streams(), 1)
+                self.assertEqual(len(spawned), 2)
+                self.assertTrue(spawned[0].terminated)
+                self.assertEqual(spawned[1].cmd[spawned[1].cmd.index("-start_number") + 1], "3")
+
+                # Old generation segment remains servable during retention grace window (no 404!)
+                r_old_seg = client_wd.get(f"/{self.slugs[0]}/seg_1_002.ts", headers={"X-Real-IP": "192.168.1.99"})
+                self.assertEqual(r_old_seg.status_code, 200)
+                self.assertEqual(r_old_seg.data, b"GEN1_2")
+                r_old_seg.close()
+
+                # New session preserves client IP and records stall_restarts=1
+                r2 = client_wd.get(f"/{self.slugs[0]}/index.m3u8", headers={"X-Real-IP": "192.168.1.99"})
+                self.assertEqual(r2.status_code, 200)
+                self.assertIn(b"#EXT-X-DISCONTINUITY\n#EXTINF:1.0,\nseg_2_003.ts", r2.data)
+                st = client_wd.get("/api/status").get_json()
+                self.assertEqual(st["streams"][self.slugs[0]]["stall_restarts"], 1)
+                self.assertEqual([c["ip"] for c in st["streams"][self.slugs[0]]["clients"]], ["192.168.1.99"])
+
+                # Expire retired dir -> cleanup_idle removes old dir and seg_1_002.ts now returns 404
+                with mgr_wd._lock:
+                    for key in list(mgr_wd._retired_dirs):
+                        old_dir, _ = mgr_wd._retired_dirs[key]
+                        mgr_wd._retired_dirs[key] = (old_dir, time.monotonic() - 1.0)
+                mgr_wd.cleanup_idle()
+                self.assertFalse(spawned[0].out_dir.exists())
+                self.assertEqual(client_wd.get(f"/{self.slugs[0]}/seg_1_002.ts").status_code, 404)
+
+                # Trigger 2 more stalls (total 3 within window), then 4th stall hits cap and stops with cooldown
+                for expected_restarts in (2, 3):
+                    cur = mgr_wd._procs[self.slugs[0]]
+                    cur.last_playlist_progress_at = time.monotonic() - 10.0
+                    self.assertEqual(mgr_wd.check_stalled_streams(), 1)
+                    self.assertEqual(client_wd.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+                    self.assertEqual(mgr_wd._procs[self.slugs[0]].stall_restarts, expected_restarts)
+
+                cur_last = mgr_wd._procs[self.slugs[0]]
+                cur_last.last_playlist_progress_at = time.monotonic() - 10.0
+                self.assertEqual(mgr_wd.check_stalled_streams(), 0)
+                self.assertNotIn(self.slugs[0], mgr_wd._procs)
+                self.assertEqual(client_wd.get(f"/{self.slugs[0]}/index.m3u8").status_code, 502)
+                self.assertEqual(mgr_wd.get_history(limit=1)[0]["reason"], "stall limit reached")
+        finally:
+            mgr_wd.shutdown()
+
+    def test_settings_persistence_profile_switch_seamless_restart_and_ro_fallback(self) -> None:
+        settings_file = self.root / "settings.json"
+        cfg_ps = proxy_app.Config(
+            m3u_path=str(self.m3u),
+            settings_path=str(settings_file),
+            playback_profile="balanced",
+            hls_dir=self.root / "hls_ps",
+            ffmpeg_hwaccel="none",
+            wait_playlist_timeout=0.6,
+        )
+        mgr_ps = proxy_app.ProxyManager(cfg_ps)
+        mgr_ps.reload_if_changed()
+        client_ps = proxy_app.create_app(mgr_ps).test_client()
+        spawned_cmds: list[list[str]] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> FakePopen:
+            spawned_cmds.append(cmd)
+            start_num = int(cmd[cmd.index("-start_number") + 1]) if "-start_number" in cmd else 0
+            seg_tpl = Path(cmd[cmd.index("-hls_segment_filename") + 1]).name
+            seg0 = seg_tpl.replace("%03d", f"{start_num:03d}")
+            seg1 = seg_tpl.replace("%03d", f"{start_num + 1:03d}")
+            seg2 = seg_tpl.replace("%03d", f"{start_num + 2:03d}")
+            body = (
+                f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n"
+                f"#EXT-X-MEDIA-SEQUENCE:{start_num}\n"
+                f"#EXTINF:1.0,\n{seg0}\n"
+                f"#EXTINF:3.0,\n{seg1}\n"
+                f"#EXTINF:3.0,\n{seg2}\n"
+            ).encode("utf-8")
+            return FakePopen(
+                cmd,
+                create_playlist=True,
+                playlist_body=body,
+                segments={seg0: b"P0", seg1: b"P1", seg2: b"P2"},
+            )
+
+        try:
+            # Dashboard HTML includes preset switcher UI
+            dash_html = client_ps.get("/").get_data(as_text=True)
+            self.assertIn("播放防抖预设", dash_html)
+
+            with mock.patch("app.subprocess.Popen", side_effect=fake_popen):
+                self.assertEqual(client_ps.get(f"/{self.slugs[0]}/index.m3u8").status_code, 200)
+                self.assertEqual(spawned_cmds[0][spawned_cmds[0].index("-hls_time") + 1], "3")
+                self.assertEqual(spawned_cmds[0][spawned_cmds[0].index("-maxrate") + 1], "6000k")
+
+                # Switch to stable_wan -> persists to settings.json and seamlessly restarts active stream!
+                r_sw = client_ps.post(
+                    "/api/settings",
+                    json={"playback_profile": "stable_wan", "epg_optimize_tvg_name": False},
+                )
+                self.assertEqual(r_sw.status_code, 200)
+                body_sw = r_sw.get_json()
+                self.assertEqual(body_sw["playback_profile"], "stable_wan")
+                self.assertFalse(body_sw["epg_optimize_tvg_name"])
+                self.assertEqual(body_sw["restarted_streams"], 1)
+                self.assertTrue(body_sw["persisted"])
+                self.assertTrue(settings_file.is_file())
+
+                self.assertEqual(len(spawned_cmds), 2)
+                self.assertEqual(spawned_cmds[1][spawned_cmds[1].index("-hls_time") + 1], "4")
+                self.assertEqual(spawned_cmds[1][spawned_cmds[1].index("-maxrate") + 1], "3000k")
+                self.assertIn("min(ih,720)", spawned_cmds[1][spawned_cmds[1].index("-vf") + 1])
+                self.assertEqual(spawned_cmds[1][spawned_cmds[1].index("-start_number") + 1], "3")
+
+                # Old segment stays servable during switch transition
+                r_old = client_ps.get(f"/{self.slugs[0]}/seg_1_000.ts")
+                self.assertEqual(r_old.status_code, 200)
+                self.assertEqual(r_old.data, b"P0")
+                r_old.close()
+
+                # Invalid profile rejected with 400
+                r_bad = client_ps.post("/api/settings", json={"playback_profile": "ultra_mega"})
+                self.assertEqual(r_bad.status_code, 400)
+
+                # Read-only mount / write failure gracefully falls back to memory-only without error
+                with mock.patch("iptv_proxy.manager.os.replace", side_effect=OSError(30, "Read-only file system")):
+                    r_ro = client_ps.post("/api/settings", json={"playback_profile": "fast_lan"})
+                    self.assertEqual(r_ro.status_code, 200)
+                    ro_json = r_ro.get_json()
+                    self.assertEqual(ro_json["playback_profile"], "fast_lan")
+                    self.assertFalse(ro_json["persisted"])
+                    self.assertFalse(ro_json["settings_storage"]["writable"])
+                    self.assertEqual(mgr_ps.playback_profile, "fast_lan")
+        finally:
+            mgr_ps.shutdown()
+
+        # Restart simulation: a new ProxyManager loads persisted settings ("stable_wan", epg_optimize=False)
+        mgr_reloaded = proxy_app.ProxyManager(cfg_ps)
+        try:
+            self.assertEqual(mgr_reloaded.playback_profile, "stable_wan")
+            self.assertFalse(mgr_reloaded.epg_optimize_tvg_name)
+            self.assertEqual(mgr_reloaded.effective_config().ffmpeg_max_height, 720)
+            self.assertEqual(mgr_reloaded.effective_config().hls_time, 4)
+        finally:
+            mgr_reloaded.shutdown()
 
 
 if __name__ == "__main__":

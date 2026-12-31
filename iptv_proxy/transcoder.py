@@ -19,6 +19,33 @@ _INLINE_AUTH_RE = re.compile(
     r"((?:rtsps?|https?|rtp|udp)://[^/\s:@'\"]+:)([^/\s@'\"]+)(@)",
     re.IGNORECASE,
 )
+_BITRATE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kKmM]?)$")
+
+
+def _parse_bitrate_kbps(spec: str) -> float | None:
+    m = _BITRATE_RE.fullmatch(spec.strip())
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    kbps = val * 1000.0 if unit == "m" else (val if unit == "k" else val / 1000.0)
+    return kbps if kbps > 0 else None
+
+
+def derive_vaapi_bitrate(maxrate: str, explicit_bitrate: str = "") -> str:
+    """Compute a smooth VAAPI VBR target average bitrate (~60% of maxrate when unset)."""
+    max_spec = maxrate.strip()
+    max_kbps = _parse_bitrate_kbps(max_spec)
+    exp_spec = explicit_bitrate.strip()
+    if exp_spec:
+        exp_kbps = _parse_bitrate_kbps(exp_spec)
+        if exp_kbps is not None and max_kbps is not None and exp_kbps > max_kbps:
+            return max_spec
+        return exp_spec
+    if max_kbps is None:
+        return max_spec
+    target_kbps = min(int(round(max_kbps)), max(300, int(round(max_kbps * 0.6))))
+    return f"{target_kbps}k"
 
 
 def mask_url_secrets(text: str) -> str:
@@ -265,12 +292,18 @@ def build_ffmpeg_cmd(
     elif video_backend == "vaapi":
         cmd.extend(["-vaapi_device", cfg.ffmpeg_vaapi_device])
 
+    # Input resilience: tolerate occasional corrupted transport packets & enlarge demux queue
+    # (intentionally omits +nobuffer to preserve clean PTS/DTS on initial HLS segments)
+    cmd.extend(["-fflags", "+discardcorrupt", "-thread_queue_size", "512"])
+
     if scheme in {"rtsp", "rtsps"}:
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", timeout_us])
     elif scheme in {"http", "https"}:
         cmd.extend([
             "-reconnect", "1",
             "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "429,5xx",
             "-reconnect_delay_max", "2",
             "-rw_timeout", timeout_us,
         ])
@@ -304,7 +337,8 @@ def build_ffmpeg_cmd(
             "-async_depth", "1",
         ])
         if cfg.ffmpeg_maxrate:
-            cmd.extend(["-rc_mode", "VBR", "-b:v", cfg.ffmpeg_maxrate, "-maxrate", cfg.ffmpeg_maxrate])
+            target_br = derive_vaapi_bitrate(cfg.ffmpeg_maxrate, cfg.ffmpeg_vaapi_bitrate)
+            cmd.extend(["-rc_mode", "VBR", "-b:v", target_br, "-maxrate", cfg.ffmpeg_maxrate])
             if cfg.ffmpeg_bufsize:
                 cmd.extend(["-bufsize", cfg.ffmpeg_bufsize])
         else:
@@ -328,7 +362,8 @@ def build_ffmpeg_cmd(
             "-async_depth", "1",
         ])
         if cfg.ffmpeg_maxrate:
-            cmd.extend(["-rc_mode", "VBR", "-b:v", cfg.ffmpeg_maxrate, "-maxrate", cfg.ffmpeg_maxrate])
+            target_br = derive_vaapi_bitrate(cfg.ffmpeg_maxrate, cfg.ffmpeg_vaapi_bitrate)
+            cmd.extend(["-rc_mode", "VBR", "-b:v", target_br, "-maxrate", cfg.ffmpeg_maxrate])
             if cfg.ffmpeg_bufsize:
                 cmd.extend(["-bufsize", cfg.ffmpeg_bufsize])
         else:

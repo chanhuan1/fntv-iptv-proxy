@@ -20,10 +20,12 @@ from iptv_proxy.config import (
     DEFAULT_M3U_CANDIDATES,
     LOG_DATEFMT,
     LOG_FORMAT,
+    PLAYBACK_PROFILES,
     SUPPORTED_SCHEMES,
     VALID_CODEC_MODES,
     VALID_HWACCEL_MODES,
     VALID_HWDECODE_MODES,
+    VALID_PLAYBACK_PROFILES,
     env_bool as _env_bool,
     env_choice as _env_choice,
     env_float as _env_float,
@@ -50,6 +52,7 @@ from iptv_proxy.transcoder import (
     ProbeResult,
     _keyframe_expr,
     build_ffmpeg_cmd,
+    derive_vaapi_bitrate,
     is_vaapi_available,
     mask_url_secrets,
     probe_stream,
@@ -69,16 +72,19 @@ __all__ = [
     "LOG_DATEFMT",
     "LOG_FORMAT",
     "LogBufferHandler",
+    "PLAYBACK_PROFILES",
     "ProbeResult",
     "ProxyManager",
     "SUPPORTED_SCHEMES",
     "VALID_CODEC_MODES",
     "VALID_HWACCEL_MODES",
     "VALID_HWDECODE_MODES",
+    "VALID_PLAYBACK_PROFILES",
     "build_ffmpeg_cmd",
     "channel_match_key",
     "classify_channel_group",
     "create_app",
+    "derive_vaapi_bitrate",
     "generate_proxy_m3u",
     "get_base_url",
     "is_vaapi_available",
@@ -359,6 +365,9 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
     @flask_app.route("/api/settings", methods=["POST"])
     def api_settings() -> Response:
         payload = request.get_json(silent=True) or {}
+        restarted_streams = 0
+        persisted: bool | None = None
+
         if "epg_optimize_tvg_name" in payload:
             raw_val = payload["epg_optimize_tvg_name"]
             if isinstance(raw_val, str):
@@ -366,7 +375,28 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
             else:
                 parsed_val = bool(raw_val)
             mgr.set_epg_optimize_tvg_name(parsed_val)
-        return jsonify({"ok": True, "epg_optimize_tvg_name": mgr.epg_optimize_tvg_name})
+            persisted = mgr.settings_storage_status()["persisted"]
+
+        if "playback_profile" in payload:
+            raw_prof = payload["playback_profile"]
+            if not isinstance(raw_prof, str):
+                return jsonify({"ok": False, "error": "Invalid playback_profile"}), 400
+            try:
+                res = mgr.set_playback_profile(raw_prof)
+            except ValueError as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 400
+            restarted_streams = res["restarted_streams"]
+            persisted = res["persisted"]
+
+        storage = mgr.settings_storage_status()
+        return jsonify({
+            "ok": True,
+            "epg_optimize_tvg_name": mgr.epg_optimize_tvg_name,
+            "playback_profile": mgr.playback_profile,
+            "restarted_streams": restarted_streams,
+            "persisted": storage["persisted"] if persisted is None else persisted,
+            "settings_storage": storage,
+        })
 
     @flask_app.route("/api/probe", methods=["POST"])
     def api_probe() -> Response:
@@ -459,15 +489,22 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
 
     channels_count = len(manager.snapshot_channels())
+    eff_cfg = manager.effective_config()
     log.info(
-        "Starting IPTV Proxy — %d channels (max_concurrent=%d, idle_timeout=%.0fs, threads=%d, "
-        "hwaccel=%s, max_height=%d, video=%s, audio=%s, epg_proxy=%s, auto_group=%s, auto_logo=%s)",
+        "Starting IPTV Proxy — %d channels (profile=%s, max_concurrent=%d, idle_timeout=%.0fs, threads=%d, "
+        "hwaccel=%s, max_height=%d, hls=%ds/%ds/ready=%d, stall=%.0fs, video=%s, audio=%s, "
+        "epg_proxy=%s, auto_group=%s, auto_logo=%s)",
         channels_count,
+        manager.playback_profile,
         cfg.max_concurrent,
         cfg.idle_timeout,
         cfg.waitress_threads,
         manager._active_hwaccel_label(),
-        cfg.ffmpeg_max_height,
+        eff_cfg.ffmpeg_max_height,
+        eff_cfg.hls_init_time,
+        eff_cfg.hls_time,
+        eff_cfg.hls_ready_segments,
+        eff_cfg.stall_timeout,
         cfg.ffmpeg_video_mode,
         cfg.ffmpeg_audio_mode,
         cfg.epg_proxy,

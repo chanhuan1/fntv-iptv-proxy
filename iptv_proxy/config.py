@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 import os
 from pathlib import Path
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 log = logging.getLogger("iptv")
@@ -17,6 +18,65 @@ SUPPORTED_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://", "rtp://", "ud
 VALID_HWACCEL_MODES = ("auto", "vaapi", "none")
 VALID_HWDECODE_MODES = ("auto", "vaapi", "none")
 VALID_CODEC_MODES = ("transcode", "copy", "auto")
+VALID_PLAYBACK_PROFILES = ("env", "balanced", "stable_wan", "fast_lan")
+
+PLAYBACK_PROFILES: dict[str, dict[str, Any]] = {
+    "balanced": {
+        "id": "balanced",
+        "label": "均衡防抖",
+        "desc": "1080p · 首片 1s / 常规 3s / 起播 2 片 · 均值 3600k / 峰值 6000k · 假死 12s",
+        "ffmpeg_max_height": 1080,
+        "ffmpeg_crf": 20,
+        "ffmpeg_maxrate": "6000k",
+        "ffmpeg_vaapi_bitrate": "3600k",
+        "ffmpeg_bufsize": "12000k",
+        "hls_time": 3,
+        "hls_init_time": 1,
+        "hls_ready_segments": 2,
+        "stall_timeout": 12.0,
+    },
+    "stable_wan": {
+        "id": "stable_wan",
+        "label": "弱网省流",
+        "desc": "720p · 首片 1s / 常规 4s / 起播 3 片 · 均值 2000k / 峰值 3000k · 假死 16s",
+        "ffmpeg_max_height": 720,
+        "ffmpeg_crf": 23,
+        "ffmpeg_maxrate": "3000k",
+        "ffmpeg_vaapi_bitrate": "2000k",
+        "ffmpeg_bufsize": "6000k",
+        "hls_time": 4,
+        "hls_init_time": 1,
+        "hls_ready_segments": 3,
+        "stall_timeout": 16.0,
+    },
+    "fast_lan": {
+        "id": "fast_lan",
+        "label": "内网极速",
+        "desc": "1080p · 首片 1s / 常规 2s / 起播 2 片 · 均值 5000k / 峰值 8000k · 假死 10s",
+        "ffmpeg_max_height": 1080,
+        "ffmpeg_crf": 19,
+        "ffmpeg_maxrate": "8000k",
+        "ffmpeg_vaapi_bitrate": "5000k",
+        "ffmpeg_bufsize": "16000k",
+        "hls_time": 2,
+        "hls_init_time": 1,
+        "hls_ready_segments": 2,
+        "stall_timeout": 10.0,
+    },
+}
+
+_PLAYBACK_OVERRIDE_ENV_VARS = (
+    "FFMPEG_MAX_HEIGHT",
+    "FFMPEG_CRF",
+    "FFMPEG_MAXRATE",
+    "FFMPEG_VAAPI_BITRATE",
+    "FFMPEG_BUFSIZE",
+    "FFMPEG_SCALE",
+    "HLS_TIME",
+    "HLS_INIT_TIME",
+    "HLS_READY_SEGMENTS",
+    "STALL_TIMEOUT",
+)
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
@@ -91,6 +151,9 @@ def env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
 @dataclass(frozen=True)
 class Config:
     m3u_path: str | None = None
+    settings_path: str | None = None
+    playback_profile: str = "env"
+    has_custom_playback_env: bool = False
     hls_dir: Path = Path("/tmp/hls")
     host: str = "0.0.0.0"
     port: int = 18888
@@ -99,6 +162,8 @@ class Config:
     waitress_threads: int = 32
     wait_playlist_timeout: float = 12.0
     dead_source_cooldown: float = 5.0
+    stall_timeout: float = 12.0
+    segment_retention_s: float = 20.0
     epg_url: str | None = None
     epg_proxy: bool = True
     epg_optimize_tvg_name: bool = True
@@ -110,6 +175,7 @@ class Config:
     ffmpeg_preset: str = "superfast"
     ffmpeg_crf: int = 20
     ffmpeg_maxrate: str = "6000k"
+    ffmpeg_vaapi_bitrate: str = ""
     ffmpeg_bufsize: str = "12000k"
     ffmpeg_threads: int = 2
     ffmpeg_audio_bitrate: str = "128k"
@@ -127,7 +193,7 @@ class Config:
     ffmpeg_analyzeduration: str = "500000"
     ffmpeg_probesize: str = "500000"
     ffmpeg_gop: int = 50
-    hls_time: int = 2
+    hls_time: int = 3
     hls_init_time: int = 1
     hls_list_size: int = 10
     hls_ready_segments: int = 2
@@ -135,10 +201,45 @@ class Config:
     log_buffer_size: int = 300
     log_level: str = "INFO"
 
+    def with_playback_profile(self, profile: str) -> Config:
+        """Return a Config with the named playback preset applied, or self for 'env'."""
+        preset = PLAYBACK_PROFILES.get(profile)
+        if preset is None:
+            return self
+        hls_time = int(preset["hls_time"])
+        hls_init_time = min(int(preset["hls_init_time"]), hls_time)
+        hls_ready = min(int(preset["hls_ready_segments"]), min(5, self.hls_list_size))
+        return replace(
+            self,
+            playback_profile=profile,
+            ffmpeg_scale="",
+            ffmpeg_max_height=int(preset["ffmpeg_max_height"]),
+            ffmpeg_crf=int(preset["ffmpeg_crf"]),
+            ffmpeg_maxrate=str(preset["ffmpeg_maxrate"]),
+            ffmpeg_vaapi_bitrate=str(preset["ffmpeg_vaapi_bitrate"]),
+            ffmpeg_bufsize=str(preset["ffmpeg_bufsize"]),
+            hls_time=hls_time,
+            hls_init_time=hls_init_time,
+            hls_ready_segments=hls_ready,
+            stall_timeout=float(preset["stall_timeout"]),
+        )
+
     @classmethod
     def from_env(cls) -> Config:
         raw_m3u = os.getenv("M3U_PATH")
         m3u_path = raw_m3u.strip() if raw_m3u and raw_m3u.strip() else None
+
+        raw_settings = os.getenv("SETTINGS_PATH")
+        settings_path = raw_settings.strip() if raw_settings and raw_settings.strip() else None
+
+        raw_profile = os.getenv("PLAYBACK_PROFILE")
+        has_custom_playback_env = any(os.getenv(k) is not None for k in _PLAYBACK_OVERRIDE_ENV_VARS)
+        if raw_profile is not None and raw_profile.strip():
+            playback_profile = env_choice("PLAYBACK_PROFILE", "balanced", VALID_PLAYBACK_PROFILES)
+        else:
+            playback_profile = "env" if has_custom_playback_env else "balanced"
+
+        base_preset = PLAYBACK_PROFILES.get(playback_profile, PLAYBACK_PROFILES["balanced"])
 
         raw_epg = os.getenv("EPG_URL")
         epg_url = raw_epg.strip() if raw_epg is not None else None
@@ -174,15 +275,33 @@ class Config:
             log.warning("Invalid FFMPEG_SCALE=%r (expected e.g. '1280:-2'); ignoring", scale)
             scale = ""
 
-        max_height = env_int("FFMPEG_MAX_HEIGHT", 1080, min_value=0, max_value=4320)
+        max_height = env_int("FFMPEG_MAX_HEIGHT", int(base_preset["ffmpeg_max_height"]), min_value=0, max_value=4320)
         if 0 < max_height < 240:
             log.warning("FFMPEG_MAX_HEIGHT=%d below minimum 240; clamping to 240", max_height)
             max_height = 240
 
-        hls_time = env_int("HLS_TIME", 2, min_value=1)
-        hls_init_time = env_int("HLS_INIT_TIME", 1, min_value=1, max_value=hls_time)
+        hls_time = env_int("HLS_TIME", int(base_preset["hls_time"]), min_value=1)
+        hls_init_time = env_int("HLS_INIT_TIME", int(base_preset["hls_init_time"]), min_value=1, max_value=hls_time)
         hls_list_size = env_int("HLS_LIST_SIZE", 10, min_value=3)
-        hls_ready_segments = env_int("HLS_READY_SEGMENTS", 2, min_value=1, max_value=min(5, hls_list_size))
+        hls_ready_segments = env_int(
+            "HLS_READY_SEGMENTS",
+            int(base_preset["hls_ready_segments"]),
+            min_value=1,
+            max_value=min(5, hls_list_size),
+        )
+
+        stall_timeout = env_float("STALL_TIMEOUT", float(base_preset["stall_timeout"]), min_value=0.0)
+        if 0.0 < stall_timeout < 4.0:
+            log.warning("STALL_TIMEOUT=%s below minimum 4.0s; clamping to 4.0s", stall_timeout)
+            stall_timeout = 4.0
+
+        segment_retention_s = env_float("SEGMENT_RETENTION_SECONDS", 20.0, min_value=0.0)
+        if segment_retention_s > 120.0:
+            log.warning("SEGMENT_RETENTION_SECONDS=%s above maximum 120.0s; clamping to 120.0s", segment_retention_s)
+            segment_retention_s = 120.0
+
+        default_vaapi_br = "" if os.getenv("FFMPEG_MAXRATE") is not None else str(base_preset["ffmpeg_vaapi_bitrate"])
+        vaapi_bitrate = env_str("FFMPEG_VAAPI_BITRATE", default_vaapi_br)
 
         logo_template = env_str("LOGO_URL_TEMPLATE", DEFAULT_LOGO_URL_TEMPLATE)
         if logo_template and "{name}" not in logo_template:
@@ -191,6 +310,9 @@ class Config:
 
         return cls(
             m3u_path=m3u_path,
+            settings_path=settings_path,
+            playback_profile=playback_profile,
+            has_custom_playback_env=has_custom_playback_env,
             hls_dir=hls_dir,
             host=env_str("HOST", "0.0.0.0") or "0.0.0.0",
             port=env_int("PORT", 18888, min_value=1, max_value=65535),
@@ -199,6 +321,8 @@ class Config:
             waitress_threads=env_int("WAITRESS_THREADS", 32, min_value=4),
             wait_playlist_timeout=env_float("WAIT_PLAYLIST_TIMEOUT", 12.0, min_value=1.0),
             dead_source_cooldown=env_float("DEAD_SOURCE_COOLDOWN", 5.0, min_value=0.0),
+            stall_timeout=stall_timeout,
+            segment_retention_s=segment_retention_s,
             epg_url=epg_url,
             epg_proxy=env_bool("EPG_PROXY", True),
             epg_optimize_tvg_name=env_bool("EPG_OPTIMIZE_TVG_NAME", True),
@@ -208,9 +332,10 @@ class Config:
             logo_url_template=logo_template,
             public_base_url=public_base,
             ffmpeg_preset=preset,
-            ffmpeg_crf=env_int("FFMPEG_CRF", 20, min_value=0, max_value=51),
-            ffmpeg_maxrate=env_str("FFMPEG_MAXRATE", "6000k"),
-            ffmpeg_bufsize=env_str("FFMPEG_BUFSIZE", "12000k"),
+            ffmpeg_crf=env_int("FFMPEG_CRF", int(base_preset["ffmpeg_crf"]), min_value=0, max_value=51),
+            ffmpeg_maxrate=env_str("FFMPEG_MAXRATE", str(base_preset["ffmpeg_maxrate"])),
+            ffmpeg_vaapi_bitrate=vaapi_bitrate,
+            ffmpeg_bufsize=env_str("FFMPEG_BUFSIZE", str(base_preset["ffmpeg_bufsize"])),
             ffmpeg_threads=env_int("FFMPEG_THREADS", 2, min_value=0),
             ffmpeg_audio_bitrate=audio_bitrate,
             ffmpeg_deinterlace=env_bool("FFMPEG_DEINTERLACE", True),

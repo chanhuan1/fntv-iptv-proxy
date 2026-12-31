@@ -152,6 +152,32 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
   .alert-banner.show {{ display: block; }}
   .client-list {{ display: flex; flex-wrap: wrap; gap: 4px; }}
   .metric-row {{ display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }}
+
+  .preset-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+  }}
+  .preset-card {{
+    text-align: left; display: flex; flex-direction: column; align-items: flex-start; gap: 5px;
+    padding: 12px 14px; border-radius: 9px; background: var(--surface-2);
+    border: 1px solid var(--border); color: var(--text); cursor: pointer;
+    transition: border-color .15s, background .15s, box-shadow .15s;
+  }}
+  .preset-card:hover {{ border-color: #64748b; background: #131f33; }}
+  .preset-card.active {{
+    border-color: var(--accent); background: rgba(14,165,233,.13);
+    box-shadow: 0 0 0 1px rgba(56,189,248,.28);
+  }}
+  .preset-card .p-head {{
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  .preset-card .p-title {{ font-size: 14px; font-weight: 700; }}
+  .preset-card .p-desc {{ color: var(--muted); font-size: 12px; line-height: 1.45; }}
+  .persist-note {{
+    display: none; margin-top: 10px; padding: 8px 12px; border-radius: 7px; font-size: 12px;
+    background: rgba(245,158,11,.13); border: 1px solid rgba(245,158,11,.38); color: #fde68a;
+  }}
+  .persist-note.show {{ display: block; }}
 </style>
 </head>
 <body>
@@ -205,6 +231,20 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       <div class="meta" id="card-epg-meta">-</div>
     </div>
   </div>
+
+  <section>
+    <div class="sec-head">
+      <h2>播放防抖预设</h2>
+      <div class="toolbar">
+        <span class="slug" id="preset-eff-summary">切换预设将无缝平滑重启当前活跃流</span>
+        <button class="sm" id="btn-preset-env" style="display:none;">恢复环境变量默认</button>
+      </div>
+    </div>
+    <div class="sec-body">
+      <div class="preset-grid" id="preset-grid"></div>
+      <div class="persist-note" id="persist-note"></div>
+    </div>
+  </section>
 
   <section>
     <div class="sec-head">
@@ -336,10 +376,12 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     timer: null,
     refreshing: false,
     refreshPending: false,
+    switchingProfile: false,
     groupsSig: "",
     channelsSig: "",
     historySig: "",
     logsSig: "",
+    presetsSig: "",
   }};
 
   const $ = (id) => document.getElementById(id);
@@ -419,8 +461,112 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       "shutdown": "服务停止",
       "channel removed or updated": "频道变更",
       "startup failed or timed out": "启动失败/超时",
+      "stall recovery": "假死自动自愈",
+      "stall limit reached": "多次假死冷却",
+      "playback profile changed": "切换预设无缝重启",
     }};
     return map[r] || r || "-";
+  }}
+
+  async function selectPlaybackProfile(profileId, label) {{
+    if (state.switchingProfile) return;
+    state.switchingProfile = true;
+    for (const btn of $("preset-grid").querySelectorAll("button")) btn.disabled = true;
+    $("btn-preset-env").disabled = true;
+    try {{
+      const r = await fetchJson("/api/settings", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ playback_profile: profileId }}),
+      }});
+      const suffix = r.persisted === false ? "（只读挂载，仅本次运行生效）" : "";
+      if (r.restarted_streams > 0) {{
+        showToast("已切换至「" + label + "」，正在无缝重启 " + r.restarted_streams + " 路活跃流" + suffix);
+      }} else {{
+        showToast("已切换至「" + label + "」" + suffix);
+      }}
+      await refreshAll(true);
+    }} catch (e) {{
+      showToast("切换预设失败");
+    }} finally {{
+      state.switchingProfile = false;
+      for (const btn of $("preset-grid").querySelectorAll("button")) btn.disabled = false;
+      $("btn-preset-env").disabled = false;
+    }}
+  }}
+
+  function renderPresets(st) {{
+    const profiles = st.playback_profiles || [];
+    const active = st.playback_profile || "balanced";
+    const eff = st.effective_playback || {{}};
+    const storage = st.settings_storage || {{}};
+
+    const effParts = [];
+    effParts.push(eff.max_height > 0 ? ("≤" + eff.max_height + "p") : "原分辨率");
+    if (eff.hls_time) {{
+      effParts.push("切片 " + (eff.hls_init_time || 1) + "s/" + eff.hls_time + "s · 起播 " + (eff.hls_ready_segments || 2) + " 片");
+    }}
+    if (eff.maxrate) {{
+      effParts.push((eff.vaapi_bitrate ? ("均值 " + eff.vaapi_bitrate + " / ") : "") + "峰值 " + eff.maxrate);
+    }}
+    if (eff.stall_timeout > 0) {{
+      effParts.push("假死 " + Math.round(eff.stall_timeout) + "s 自愈");
+    }}
+    const prefix = active === "env" ? "当前生效（环境变量）：" : "当前生效：";
+    $("preset-eff-summary").textContent = prefix + effParts.join(" · ");
+
+    const envBtn = $("btn-preset-env");
+    if (st.has_custom_playback_env && active !== "env") {{
+      envBtn.style.display = "";
+      envBtn.textContent = "恢复环境变量默认";
+    }} else {{
+      envBtn.style.display = "none";
+    }}
+
+    const noteEl = $("persist-note");
+    if (storage && storage.writable === false) {{
+      noteEl.textContent =
+        "提示：当前配置目录不可写（" + (storage.path || "/config/settings.json") +
+        "），面板修改仅本次运行生效；如需重启保留，请在 docker-compose.yml 中移除 /config 挂载的 :ro 或确保写权限。";
+      noteEl.classList.add("show");
+    }} else {{
+      noteEl.classList.remove("show");
+    }}
+
+    const sig = active + "|" + JSON.stringify(profiles);
+    if (sig === state.presetsSig) return;
+    state.presetsSig = sig;
+
+    const grid = $("preset-grid");
+    grid.textContent = "";
+    for (const p of profiles) {{
+      const isAct = p.id === active;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "preset-card" + (isAct ? " active" : "");
+      btn.disabled = state.switchingProfile;
+
+      const head = document.createElement("div");
+      head.className = "p-head";
+      const title = document.createElement("span");
+      title.className = "p-title";
+      title.textContent = p.label;
+      head.appendChild(title);
+      if (isAct) {{
+        head.appendChild(makeBadge("当前生效", "info"));
+      }}
+      btn.appendChild(head);
+
+      const desc = document.createElement("div");
+      desc.className = "p-desc";
+      desc.textContent = p.desc;
+      btn.appendChild(desc);
+
+      btn.onclick = () => {{
+        if (!isAct) selectPlaybackProfile(p.id, p.label);
+      }};
+      grid.appendChild(btn);
+    }}
   }}
 
   function renderStatus(st) {{
@@ -469,6 +615,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
     $("card-hw-meta").textContent = st.max_height > 0
       ? "4K/超高分辨率自动限制 ≤" + st.max_height + "p"
       : "保持源分辨率";
+    renderPresets(st);
 
     if (typeof st.epg_optimize_tvg_name === "boolean" && !$("chk-merge-lines").disabled) {{
       $("chk-merge-lines").checked = st.epg_optimize_tvg_name;
@@ -518,6 +665,10 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
         title.style.fontWeight = "600";
         title.textContent = (info.name || slug) + " ";
         title.appendChild(makeBadge(info.ready ? "播放中" : "启动中", info.ready ? "ok" : "warn"));
+        if (info.stall_restarts > 0) {{
+          title.appendChild(document.createTextNode(" "));
+          title.appendChild(makeBadge("自愈 " + info.stall_restarts + "次", "warn"));
+        }}
         const sub = document.createElement("div");
         sub.className = "slug";
         sub.textContent = slug + (info.group ? " · " + info.group : "");
@@ -680,6 +831,10 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       const tdReason = document.createElement("td");
       tdReason.className = "slug";
       tdReason.textContent = fmtReason(item.reason);
+      if (item.stall_restarts > 0) {{
+        tdReason.appendChild(document.createTextNode(" "));
+        tdReason.appendChild(makeBadge("自愈 " + item.stall_restarts + "次", "warn"));
+      }}
       tr.appendChild(tdReason);
 
       tbody.appendChild(tr);
@@ -941,9 +1096,10 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
         body: JSON.stringify({{ epg_optimize_tvg_name: enabled }}),
       }});
       $("chk-merge-lines").checked = !!r.epg_optimize_tvg_name;
-      showToast(enabled
+      const suffix = r.persisted === false ? "（只读挂载，仅本次运行生效）" : "";
+      showToast((enabled
         ? "已开启线路合并，请在飞牛影视刷新直播源"
-        : "已关闭线路合并（高清/标清独立显示），请在飞牛影视刷新直播源");
+        : "已关闭线路合并（高清/标清独立显示），请在飞牛影视刷新直播源") + suffix);
       refreshAll(true);
     }} catch (e) {{
       $("chk-merge-lines").checked = !enabled;
@@ -952,6 +1108,7 @@ def render_dashboard_html(status: dict[str, Any]) -> str:
       $("chk-merge-lines").disabled = false;
     }}
   }});
+  $("btn-preset-env").onclick = () => selectPlaybackProfile("env", "环境变量默认");
   $("btn-probe-all").onclick = async () => {{
     try {{
       const r = await fetchJson("/api/probe", {{

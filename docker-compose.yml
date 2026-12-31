@@ -17,6 +17,7 @@ services:
       - TZ=Asia/Shanghai
       - M3U_PATH=/config/iptv_channels.m3u
       # Performance & transcoding options (uncomment as needed):
+      # - PLAYBACK_PROFILE=balanced    # balanced | stable_wan | fast_lan | env
       # - FFMPEG_HWACCEL=auto          # auto | vaapi | none
       # - FFMPEG_HWDECODE=auto         # auto | vaapi | none (full GPU decode+encode when VAAPI active)
       # - FFMPEG_MAX_HEIGHT=1080       # auto-downscale 4K/UHD to 1080p (0 to keep original resolution)
@@ -26,10 +27,14 @@ services:
       # - FFMPEG_LOW_LATENCY=true      # disables B-frames & lookahead for fast zapping & low RAM
       # - FFMPEG_CRF=20
       # - FFMPEG_MAXRATE=6000k
+      # - FFMPEG_VAAPI_BITRATE=3600k   # VAAPI VBR average target (auto ~60% of FFMPEG_MAXRATE when unset)
       # - FFMPEG_BUFSIZE=12000k
       # - FFMPEG_THREADS=2
       # - FFMPEG_DEINTERLACE=true
       # - FFMPEG_SCALE=                # e.g. 1280:-2 (overrides FFMPEG_MAX_HEIGHT)
+      # - HLS_TIME=3                   # regular HLS segment duration in seconds (default 3s for anti-stutter)
+      # - STALL_TIMEOUT=12             # auto-restart stalled streams if no new segments for N seconds (0=off)
+      # - SEGMENT_RETENTION_SECONDS=20 # keep old segments briefly after seamless restarts to prevent 404
       # - MAX_CONCURRENT=3
       # - IDLE_TIMEOUT=30
       # - WAITRESS_THREADS=32
@@ -46,6 +51,8 @@ services:
       # - LOG_BUFFER_SIZE=300          # in-memory log lines kept for Web UI
       # - PUBLIC_BASE_URL=
     volumes:
-      - ./config:/config:ro
+      # Mount writable so Web UI settings (preset & line-merge) persist to /config/settings.json.
+      # Mounting with :ro still works cleanly (settings remain in memory only).
+      - ./config:/config
     tmpfs:
       - /tmp/hls:size=256m,mode=1777

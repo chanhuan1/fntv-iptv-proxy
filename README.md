@@ -21,7 +21,7 @@ flowchart LR
 
 ## 特性
 
-- **极速换台与断流无缝续播** — `-tune zerolatency` + 基于 `prev_forced_t` 的 1 秒首片关键帧 + `-avoid_negative_ts make_non_negative` + 原子写盘与首播双切片保障；上游断流重启时自动保持单调递增的 HLS `MEDIA-SEQUENCE` 并注入 `#EXT-X-DISCONTINUITY`，HTTP 源启用 `-reconnect`，避免播放器卡死
+- **均衡防抖、假死自愈与断流无缝续播** — `-tune zerolatency` + 基于 `prev_forced_t` 的 1 秒首片 / 3 秒常规切片防抖缓冲 + `-fflags +discardcorrupt` / `-thread_queue_size 512` 坏包容错；VAAPI 拆离均值目标码率与峰值上限避免码率虚高；内置假死看门狗（超时无新切片自动无缝重启）+ 重启旧切片 20 秒延迟清理防 404 + 单调 `MEDIA-SEQUENCE` & `#EXT-X-DISCONTINUITY` 衔接；HTTP 源启用断网与 `429/5xx` 自动重连，`copy` 直通模式兼容长 GOP 不超时
 - **Intel VAAPI 全链路硬解+硬编与 4K 自动降分辨率** — `x86_64` 镜像内置 `intel-media-driver` / `libva-intel-driver`，挂载 `/dev/dri` 即自动启用 VAAPI 硬件解码 + `deinterlace_vaapi` + `scale_vaapi`（4K/10-bit 源默认自动降为 8-bit 1080p NV12）+ `h264_vaapi` 硬编；遇异常源按频道自动三层降级（去硬件反交错 → CPU 解码+GPU 硬编 → `libx264` 软编）
 - **智能编码直通（`auto` / `copy`）** — 支持按频道自动探测（带并发去重与结果缓存），已是 8-bit 逐行 H.264（且不超过分辨率上限）/ 立体声 AAC 的源直接 `-c copy` 近零 CPU 转发
 - **频道自动增强与本地 EPG 代理** — 不修改原 M3U 文件，动态智能分组（4K/央视/卫视/地方/少儿教育/影视特色/轮播）、自动补全缺失台标；内置 `/epg.xml` 本地定时缓存代理（支持 `.xml`/`.xml.gz` 与 gzip 压缩响应），同步优化 `tvg-name` 提升节目单匹配率并消除 HTTPS 混合内容问题
@@ -102,7 +102,8 @@ services:
       # - FFMPEG_VIDEO_MODE=auto
       # - FFMPEG_AUDIO_MODE=auto
     volumes:
-      - ./config:/config:ro
+      # 可写挂载用于持久化 Web 面板设置（/config/settings.json）；保留 :ro 也可正常运行（仅内存生效）
+      - ./config:/config
     tmpfs:
       - /tmp/hls:size=256m,mode=1777
 ```
@@ -145,7 +146,8 @@ http://NAS_IP:18888/iptv.m3u
 
 直接访问 `http://NAS_IP:18888/` 即可打开内置运维看板（纯本地零外部 CDN 依赖）：
 
-- **系统与实时活跃流监控**：顶部实时展示系统 CPU、进程/容器内存、HLS tmpfs 缓存与总出站带宽；每路流展示中文频道名、帧率（fps）、转码速度（speed）、实际输出码率（Mbps）、单路 CPU/内存占用、当前观看客户端 IP 及一键手动停止
+- **播放防抖预设切换（自动持久化）**：提供「均衡防抖 / 弱网省流 / 内网极速」三档极简预设一键切换，点击后自动持久化到 `/config/settings.json` 并无缝平滑重启当前活跃流；若容器以 `:ro` 只读挂载则自动降级内存生效并提示
+- **系统与实时活跃流监控**：顶部实时展示系统 CPU、进程/容器内存、HLS tmpfs 缓存与总出站带宽；每路流展示中文频道名、帧率（fps）、转码速度（speed）、实际输出码率（Mbps）、单路 CPU/内存占用、假死自愈次数、当前观看客户端 IP 及一键手动停止
 - **最近观看记录**：内存中自动记录近期播放过的频道、客户端 IP、编码/码率、观看时长与流量，支持一键清空
 - **频道列表与测活**：按分组/名称检索频道、复制单频道播放链接、一键切换「合并同名线路」、手动触发低并发测活（`ffprobe` 检测可用性、分辨率、音视频编码与延迟）
 - **实时日志**：免 SSH 直接查看最近应用与 FFmpeg 日志（带 `YYYY-MM-DD HH:MM:SS` 日期时间，自动脱敏 URL 中的鉴权参数）
@@ -192,12 +194,16 @@ docker logs -f fntv-iptv-proxy
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `M3U_PATH` | 自动检测 | M3U 路径；未设置时依次查找 `/config/iptv_channels.m3u`、`iptv_channels.m3u` |
+| `SETTINGS_PATH` | M3U 同目录 `settings.json` | Web 面板运行时设置持久化路径（目录只读时自动降级内存生效） |
+| `PLAYBACK_PROFILE` | `balanced`（自定义参数时为 `env`） | 播放防抖预设：`balanced`（均衡防抖）/ `stable_wan`（弱网省流）/ `fast_lan`（内网极速）/ `env` |
 | `PORT` | `18888` | 监听端口 |
 | `IDLE_TIMEOUT` | `30` | 频道空闲超时时间（秒，最小 `5`） |
 | `MAX_CONCURRENT` | `3` | 最大同时转码频道数（最小 `1`） |
 | `WAITRESS_THREADS` | `32` | HTTP 工作线程数（最小 `4`） |
 | `WAIT_PLAYLIST_TIMEOUT` | `12` | 首个 HLS 切片等待超时（秒） |
 | `DEAD_SOURCE_COOLDOWN` | `5` | 死源失败冷却时间（秒，`0` 为关闭） |
+| `STALL_TIMEOUT` | `12` | 假死看门狗阈值（秒）：已就绪流超过该时长无新切片产出即自动无缝重启（`0` 关闭，最小 `4`） |
+| `SEGMENT_RETENTION_SECONDS` | `20` | 无缝重启/自愈后旧代 `.ts` 切片保留宽限期（秒，`0`–`120`），避免切换瞬间 404 |
 | `EPG_URL` | 透传或 `http://epg.51zmt.top:8000/e.xml` | 强制指定上游 EPG 地址；设为空字符串 `""` 可关闭 EPG |
 | `EPG_PROXY` | `true` | 开启本地 `/epg.xml` 缓存代理（支持 `.xml`/`.xml.gz` 并优化 `tvg-name` 匹配） |
 | `EPG_OPTIMIZE_TVG_NAME` | `true` | 按 EPG 规范化 `tvg-name` 以提升节目单匹配（飞牛会将同 `tvg-name` 的高清/标清合并为多线路；设为 `false` 保持各自独立频道） |
@@ -217,6 +223,7 @@ docker logs -f fntv-iptv-proxy
 | `FFMPEG_LOW_LATENCY` | `true` | 开启 `-tune zerolatency`，减少起播缓冲并降低内存占用 |
 | `FFMPEG_CRF` | `20` | 画质参数（`0`–`51`，越小越清晰、CPU 占用越高） |
 | `FFMPEG_MAXRATE` | `6000k` | 视频峰值码率上限（外网带宽较小可调低如 `3000k`，留空不限） |
+| `FFMPEG_VAAPI_BITRATE` | 自动（`FFMPEG_MAXRATE` 的 60%，默认 `3600k`） | VAAPI VBR 平均目标码率，避免均值常驻峰值导致外网突发卡顿 |
 | `FFMPEG_BUFSIZE` | `12000k` | VBV 缓冲区大小（建议设为 `FFMPEG_MAXRATE` 的 2 倍） |
 | `FFMPEG_THREADS` | `2` | 每路软编线程数（`0` 为自动） |
 | `FFMPEG_GOP` | `50` | 最大关键帧间隔帧数 |
@@ -224,7 +231,7 @@ docker logs -f fntv-iptv-proxy
 | `FFMPEG_SCALE` | 空（沿用 `FFMPEG_MAX_HEIGHT`） | 强制指定缩放分辨率（如 `1280:-2` 降到 720p 节省 CPU 与外网带宽） |
 | `FFMPEG_AUDIO_BITRATE` | `128k` | AAC 立体声音频码率 |
 | `FFMPEG_TIMEOUT` | `5` | 拉流连接/读写超时（秒） |
-| `HLS_TIME` | `2` | 常规 HLS 切片时长（秒） |
+| `HLS_TIME` | `3` | 常规 HLS 切片时长（秒，默认 `3s` 平衡换台速度与抗抖缓冲） |
 | `HLS_INIT_TIME` | `1` | 首个 HLS 切片时长（秒，越小换台越快） |
 | `HLS_READY_SEGMENTS` | `2` | 首次起播前等待就绪的最少切片数（`1`–`5`，默认 `2` 保证飞牛等播放器首播不因单切片失败） |
 | `HLS_LIST_SIZE` | `10` | 播放列表保留切片数量 |
