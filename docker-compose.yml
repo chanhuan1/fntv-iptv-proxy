@@ -15,51 +15,28 @@ services:
     #   - "109"
     environment:
       - TZ=Asia/Shanghai
-      - M3U_PATH=/config/iptv_channels.m3u
-      # Admin Web UI login password (leave unset/empty to disable login).
-      # Locks client IP for 10 min after 3 consecutive wrong passwords (+10 min per repeat round).
-      # Does NOT block /iptv.m3u, /epg.xml, HLS streams, or Docker /health checks.
-      # - ADMIN_PASSWORD=change-me-strong-password
-      # - ADMIN_SESSION_TTL=604800     # login session lifetime in seconds (default 7 days)
-      # - ADMIN_MAX_ATTEMPTS=3         # wrong passwords before lockout
-      # - ADMIN_LOCKOUT_SECONDS=600    # lockout duration per 3-failure round (10 minutes)
-      # Performance & transcoding options (uncomment as needed):
-      # - PLAYBACK_PROFILE=balanced    # balanced | stable_wan | fast_lan | env
-      # - FFMPEG_HWACCEL=auto          # auto | vaapi | none
-      # - FFMPEG_HWDECODE=auto         # auto | vaapi | none (full GPU decode+encode when VAAPI active)
-      # - FFMPEG_MAX_HEIGHT=1080       # auto-downscale 4K/UHD to 1080p (0 to keep original resolution)
-      # - FFMPEG_VIDEO_MODE=transcode  # transcode | copy | auto (auto probes & copies H.264)
-      # - FFMPEG_AUDIO_MODE=transcode  # transcode | copy | auto (auto probes & copies AAC)
-      # - FFMPEG_PRESET=superfast      # ultrafast | superfast | veryfast
-      # - FFMPEG_LOW_LATENCY=true      # disables B-frames & lookahead for fast zapping & low RAM
-      # - FFMPEG_CRF=20
-      # - FFMPEG_MAXRATE=6000k
-      # - FFMPEG_VAAPI_BITRATE=3600k   # VAAPI VBR average target (auto ~60% of FFMPEG_MAXRATE when unset)
-      # - FFMPEG_BUFSIZE=12000k
-      # - FFMPEG_THREADS=2
-      # - FFMPEG_DEINTERLACE=true
-      # - FFMPEG_SCALE=                # e.g. 1280:-2 (overrides FFMPEG_MAX_HEIGHT)
-      # - HLS_TIME=3                   # regular HLS segment duration in seconds (default 3s for anti-stutter)
-      # - STALL_TIMEOUT=12             # auto-restart stalled streams if no new segments for N seconds (0=off)
-      # - SEGMENT_RETENTION_SECONDS=20 # keep old segments briefly after seamless restarts to prevent 404
+      # 启动后直接打开 http://NAS_IP:18888/ 即可通过 Web 引导完成密码、上传/订阅播放源及全部参数配置。
+      # 以下环境变量均可选，作为默认值并完全向后兼容：
+      # - M3U_PATH=/config/iptv_channels.m3u   # 若存在本地 M3U 文件，将自动作为内置本地文件源热加载并参与聚合
+      # - DB_PATH=/config/iptv.db              # SQLite 管理数据库路径（默认与配置目录同级）
+      # - ADMIN_PASSWORD=change-me             # 固定后台管理密码（不设置时可在 Web 中自由设置/修改）
+      # - STREAM_TOKEN=                        # 可选订阅与播放防盗链 Token（也可在 Web 安全设置中一键生成）
+      # - PORT=18888
+      # - PLAYBACK_PROFILE=balanced            # balanced | stable_wan | fast_lan | env
+      # - FFMPEG_HWACCEL=auto                  # auto | vaapi | none
+      # - FFMPEG_HWDECODE=auto                 # auto | vaapi | none
+      # - FFMPEG_VIDEO_MODE=transcode          # transcode | copy | auto
+      # - FFMPEG_AUDIO_MODE=transcode          # transcode | copy | auto
       # - MAX_CONCURRENT=3
       # - IDLE_TIMEOUT=30
-      # - WAITRESS_THREADS=32
-      # - PORT=18888
-      # Channel enhancement & local EPG proxy (all enabled by default):
-      # - AUTO_GROUP=true              # auto-group generic/ungrouped channels (4K/央视/卫视/地方/少儿教育/影视特色/轮播)
-      # - AUTO_LOGO=true               # auto-fill missing tvg-logo from EPG or LOGO_URL_TEMPLATE
-      # - LOGO_URL_TEMPLATE=https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/{name}.png
-      # - EPG_PROXY=true               # cache & serve upstream EPG locally at /epg.xml
-      # - EPG_OPTIMIZE_TVG_NAME=true   # normalize tvg-name to EPG display-name (set false to prevent player multi-line merging)
-      # - EPG_CACHE_TTL=21600          # EPG refresh interval in seconds (6h)
+      # - AUTO_PROBE_ENABLED=false             # 定时低并发全量测活（也可在 Web 中开启）
+      # - AUTO_PROBE_INTERVAL_HOURS=24
+      # - AUTO_HIDE_FAIL_THRESHOLD=3           # 连续测活失败 N 次自动隐藏（0=关闭）
       # - EPG_URL=http://epg.51zmt.top:8000/e.xml
-      # - PROBE_CONCURRENCY=2          # low-concurrency limit for Web UI channel health checks
-      # - LOG_BUFFER_SIZE=300          # in-memory log lines kept for Web UI
       # - PUBLIC_BASE_URL=
     volumes:
-      # Mount writable so Web UI settings (preset & line-merge) persist to /config/settings.json.
-      # Mounting with :ro still works cleanly (settings remain in memory only).
+      # 建议可写挂载，用于持久化 SQLite 数据库（/config/iptv.db）、播放源与 Web 全部设置；
+      # 保留 :ro 只读挂载仍可降级内存运行。
       - ./config:/config
     tmpfs:
       - /tmp/hls:size=256m,mode=1777

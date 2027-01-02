@@ -103,7 +103,18 @@ class ProbeResult:
         }
 
 
-def probe_stream(url: str, cfg: Config, *, timeout_override: float | None = None) -> ProbeResult:
+def _sanitize_header_val(val: str) -> str:
+    return (val or "").replace("\r", "").replace("\n", "").strip()
+
+
+def probe_stream(
+    url: str,
+    cfg: Config,
+    *,
+    timeout_override: float | None = None,
+    user_agent: str = "",
+    referer: str = "",
+) -> ProbeResult:
     """Inspect stream codecs/resolution via ffprobe for stream-copy eligibility & health checks."""
     started = time.monotonic()
     scheme = urlsplit(url).scheme.lower()
@@ -119,6 +130,13 @@ def probe_stream(url: str, cfg: Config, *, timeout_override: float | None = None
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", timeout_us])
     else:
         cmd.extend(["-rw_timeout", timeout_us])
+        if scheme in {"http", "https"}:
+            ua = _sanitize_header_val(user_agent)
+            ref = _sanitize_header_val(referer)
+            if ua:
+                cmd.extend(["-user_agent", ua])
+            if ref:
+                cmd.extend(["-headers", f"Referer: {ref}\r\n"])
 
     cmd.extend([
         "-analyzeduration", cfg.ffmpeg_analyzeduration,
@@ -257,6 +275,8 @@ def build_ffmpeg_cmd(
     copy_audio: bool = False,
     session_gen: int = 0,
     start_number: int = 0,
+    user_agent: str = "",
+    referer: str = "",
 ) -> list[str]:
     """Build protocol-aware, low-latency FFmpeg command for HLS transcoding.
 
@@ -307,6 +327,12 @@ def build_ffmpeg_cmd(
             "-reconnect_delay_max", "2",
             "-rw_timeout", timeout_us,
         ])
+        ua = _sanitize_header_val(user_agent)
+        ref = _sanitize_header_val(referer)
+        if ua:
+            cmd.extend(["-user_agent", ua])
+        if ref:
+            cmd.extend(["-headers", f"Referer: {ref}\r\n"])
     else:
         cmd.extend(["-rw_timeout", timeout_us])
 

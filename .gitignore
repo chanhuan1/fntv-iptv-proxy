@@ -1,6 +1,12 @@
 channels.json
 *.m3u
 config/*.m3u
+*.db
+*.db-wal
+*.db-shm
+config/*.db*
+settings.json
+config/settings.json
 mediamtx.yml
 .DS_Store
 __pycache__/

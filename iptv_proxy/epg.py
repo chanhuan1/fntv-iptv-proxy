@@ -102,12 +102,27 @@ class EPGCache:
 
     @property
     def enabled(self) -> bool:
-        return self._enabled
+        with self._lock:
+            return self._enabled
 
     @property
     def version(self) -> int:
         with self._lock:
             return self._version
+
+    def configure(self, *, enabled: bool | None = None, ttl: float | None = None) -> None:
+        """Update EPG proxy runtime enabled/TTL settings without restarting."""
+        start_bg = False
+        with self._lock:
+            if enabled is not None:
+                prev = self._enabled
+                self._enabled = bool(enabled)
+                if self._enabled and not prev:
+                    start_bg = True
+            if ttl is not None:
+                self._ttl = max(300.0, float(ttl))
+        if start_bg:
+            self.start_background_refresh()
 
     def _is_stale_locked(self, now: float, target_url: str) -> bool:
         if not target_url:

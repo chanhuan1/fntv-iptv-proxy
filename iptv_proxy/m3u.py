@@ -151,10 +151,12 @@ def _split_extinf(line: str) -> tuple[str, str]:
     return line, ""
 
 
-def _make_channel_slug(url: str, used_slugs: set[str]) -> str:
+def make_channel_slug(url: str, used_slugs: set[str] | None = None) -> str:
     """Create a deterministic, filesystem-safe slug based on the source URL."""
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
     base = f"ch_{digest}"
+    if used_slugs is None:
+        return base
     slug = base
     suffix = 2
     while slug in used_slugs:
@@ -162,6 +164,10 @@ def _make_channel_slug(url: str, used_slugs: set[str]) -> str:
         suffix += 1
     used_slugs.add(slug)
     return slug
+
+
+# Backward-compatible internal alias
+_make_channel_slug = make_channel_slug
 
 
 def normalize_channel_name(name: str) -> str:
@@ -253,14 +259,21 @@ def resolve_channel_metadata(
     raw_logo = ext.get("tvg-logo", "")
     raw_group = ext.get("group-title", "")
 
-    effective_group = classify_channel_group(name, raw_group) if auto_group else raw_group
+    effective_group = raw_group
+    if auto_group and not ch.get("group_resolved"):
+        effective_group = classify_channel_group(name, raw_group)
 
     epg_name: str | None = None
     epg_icon: str | None = None
     if epg_lookup is not None:
         epg_name, epg_icon = epg_lookup(raw_tvg_name, name)
 
-    effective_tvg_name = (epg_name or raw_tvg_name) if optimize_tvg_name else raw_tvg_name
+    ov = ch.get("override") if isinstance(ch.get("override"), dict) else None
+    has_custom_tvg_name = bool(ov and ov.get("custom_tvg_name"))
+    if has_custom_tvg_name:
+        effective_tvg_name = raw_tvg_name
+    else:
+        effective_tvg_name = (epg_name or raw_tvg_name) if optimize_tvg_name else raw_tvg_name
 
     effective_logo = raw_logo
     if not effective_logo and auto_logo:
@@ -283,15 +296,25 @@ def resolve_channel_metadata(
     return result
 
 
-def parse_m3u(path: str | Path) -> tuple[list[dict[str, Any]], str | None]:
-    """Parse an M3U playlist and return (channels, source_epg_url)."""
+def _detect_playlist_format(lines: list[str]) -> str:
+    """Detect whether playlist text is M3U or Chinese IPTV TXT (#genre# / name,url)."""
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if upper.startswith("#EXTM3U") or upper.startswith("#EXTINF:"):
+            return "m3u"
+        if ",#genre#" in line.lower():
+            return "txt"
+    return "txt"
+
+
+def _parse_m3u_lines(lines: list[str]) -> tuple[list[dict[str, Any]], str | None]:
     channels: list[dict[str, Any]] = []
     source_epg_url: str | None = None
     used_slugs: set[str] = set()
     pending: dict[str, Any] | None = None
-
-    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-        lines = f.readlines()
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -313,14 +336,22 @@ def parse_m3u(path: str | Path) -> tuple[list[dict[str, Any]], str | None]:
         if upper.startswith("#EXTINF:"):
             meta_part, display = _split_extinf(line)
             extras: dict[str, str] = {}
+            user_agent = ""
+            referer = ""
             for m in _ATTR_RE.finditer(meta_part):
                 key = m.group(1).lower()
                 val = m.group(2).strip()
                 if key in {"tvg-id", "tvg-name", "tvg-logo", "group-title"} and val:
                     extras[key] = val
+                elif key == "http-user-agent" and val:
+                    user_agent = val
+                elif key in {"http-referrer", "http-referer"} and val:
+                    referer = val
             pending = {
                 "display": display,
                 "extras": extras,
+                "user_agent": user_agent,
+                "referer": referer,
             }
             continue
 
@@ -330,8 +361,20 @@ def parse_m3u(path: str | Path) -> tuple[list[dict[str, Any]], str | None]:
                 pending["extras"]["group-title"] = grp
             continue
 
+        if upper.startswith("#EXTVLCOPT:"):
+            opt = line.split(":", 1)[1].strip()
+            if pending is not None and "=" in opt:
+                ok, ov = opt.split("=", 1)
+                ok_low = ok.strip().lower()
+                ov_clean = ov.strip()
+                if ok_low == "http-user-agent" and ov_clean and not pending["user_agent"]:
+                    pending["user_agent"] = ov_clean
+                elif ok_low in {"http-referrer", "http-referer"} and ov_clean and not pending["referer"]:
+                    pending["referer"] = ov_clean
+            continue
+
         if line.startswith("#"):
-            # Skip intervening directives like #EXTVLCOPT:, #KODIPROP:, or comments
+            # Skip intervening directives like #KODIPROP: or comments
             continue
 
         if pending is None:
@@ -345,16 +388,131 @@ def parse_m3u(path: str | Path) -> tuple[list[dict[str, Any]], str | None]:
             log.warning("Skipping unsupported stream URL: %s", url)
             continue
 
-        slug = _make_channel_slug(url, used_slugs)
+        slug = make_channel_slug(url, used_slugs)
         name = meta["display"] or meta["extras"].get("tvg-name") or slug
-        channels.append({
+        entry: dict[str, Any] = {
             "slug": slug,
             "name": name,
             "url": url,
             "extras": meta["extras"],
-        })
+        }
+        if meta["user_agent"]:
+            entry["user_agent"] = meta["user_agent"]
+        if meta["referer"]:
+            entry["referer"] = meta["referer"]
+        channels.append(entry)
 
     return channels, source_epg_url
+
+
+def _parse_txt_lines(lines: list[str], *, allow_bare_urls: bool = False) -> list[dict[str, Any]]:
+    """Parse Chinese IPTV TXT format ('Group,#genre#' and 'Name,URL[#URL2]')."""
+    channels: list[dict[str, Any]] = []
+    used_slugs: set[str] = set()
+    current_group = ""
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+
+        # Group header: "央视频道,#genre#"
+        if ",#genre#" in line.lower():
+            grp_part = line.split(",", 1)[0].strip()
+            current_group = grp_part
+            continue
+
+        if "," in line:
+            name_part, url_part = line.split(",", 1)
+            name = name_part.strip()
+            raw_urls = url_part.strip()
+            if not raw_urls:
+                continue
+            # Support multi-source '#' separated URLs on a single TXT line (common in China IPTV lists)
+            # Only split on '#' when the next segment starts with a valid stream scheme
+            url_candidates: list[str] = []
+            parts = raw_urls.split("#")
+            buf = parts[0]
+            for nxt in parts[1:]:
+                if nxt.strip().lower().startswith(SUPPORTED_SCHEMES):
+                    url_candidates.append(buf.strip())
+                    buf = nxt
+                else:
+                    buf = buf + "#" + nxt
+            url_candidates.append(buf.strip())
+
+            for candidate in url_candidates:
+                # Strip optional "$remark" suffix used in some TVBox/DIYP TXT playlists
+                # Only strip '$' when it clearly acts as a trailing label (not inside query parameters)
+                clean_url = candidate
+                if "$" in clean_url:
+                    before_dollar, after_dollar = clean_url.split("$", 1)
+                    if (
+                        before_dollar.lower().startswith(SUPPORTED_SCHEMES)
+                        and after_dollar
+                        and not after_dollar.startswith("/")
+                        and "&" not in after_dollar
+                        and "=" not in after_dollar
+                    ):
+                        clean_url = before_dollar.strip()
+                if not clean_url.lower().startswith(SUPPORTED_SCHEMES):
+                    log.warning("Skipping unsupported stream URL: %s", clean_url)
+                    continue
+                slug = make_channel_slug(clean_url, used_slugs)
+                extras: dict[str, str] = {}
+                if current_group:
+                    extras["group-title"] = current_group
+                channels.append({
+                    "slug": slug,
+                    "name": name or slug,
+                    "url": clean_url,
+                    "extras": extras,
+                })
+        elif allow_bare_urls and line.lower().startswith(SUPPORTED_SCHEMES):
+            slug = make_channel_slug(line, used_slugs)
+            extras = {"group-title": current_group} if current_group else {}
+            channels.append({
+                "slug": slug,
+                "name": slug,
+                "url": line,
+                "extras": extras,
+            })
+
+    return channels
+
+
+def parse_playlist_text(
+    text: str,
+    *,
+    fmt: str = "auto",
+    allow_bare_urls: bool = False,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Parse M3U/M3U8 or Chinese IPTV TXT playlist text and return (channels, source_epg_url)."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.splitlines()
+    chosen = fmt.lower().strip() if fmt else "auto"
+    if chosen == "auto":
+        chosen = _detect_playlist_format(lines)
+    if chosen == "m3u":
+        return _parse_m3u_lines(lines)
+    return _parse_txt_lines(lines, allow_bare_urls=allow_bare_urls), None
+
+
+def parse_m3u(path: str | Path) -> tuple[list[dict[str, Any]], str | None]:
+    """Parse a playlist file (M3U/M3U8 or TXT) and return (channels, source_epg_url)."""
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        text = f.read()
+    lines = text.splitlines()
+    has_extinf = any(ln.strip().upper().startswith("#EXTINF:") for ln in lines if ln.strip())
+    has_genre = any(",#genre#" in ln.lower() for ln in lines if ln.strip())
+    if has_extinf:
+        return _parse_m3u_lines(lines)
+    if has_genre:
+        return _parse_txt_lines(lines), None
+    if str(path).lower().endswith((".m3u", ".m3u8")):
+        return _parse_m3u_lines(lines)
+    return _parse_txt_lines(lines), None
 
 
 def generate_proxy_m3u(
@@ -368,7 +526,7 @@ def generate_proxy_m3u(
     epg_lookup: Callable[[str, str], tuple[str | None, str | None]] | None = None,
     optimize_tvg_name: bool = True,
 ) -> str:
-    """Generate a standards-compliant M3U pointing to this proxy's HLS endpoints."""
+    """Generate a standards-compliant M3U pointing to this proxy's endpoints (or direct URLs)."""
     if epg_url:
         safe_epg = epg_url.replace('"', "")
         lines = [f'#EXTM3U x-tvg-url="{safe_epg}"']
@@ -376,7 +534,9 @@ def generate_proxy_m3u(
         lines = ["#EXTM3U"]
 
     for ch in channels:
-        if auto_group or auto_logo or epg_lookup is not None:
+        if "resolved_extras" in ch and isinstance(ch["resolved_extras"], dict):
+            ext = ch["resolved_extras"]
+        elif auto_group or auto_logo or epg_lookup is not None:
             ext = resolve_channel_metadata(
                 ch,
                 auto_group=auto_group,
@@ -400,8 +560,54 @@ def generate_proxy_m3u(
             extinf += " " + " ".join(attrs)
         extinf += f",{ch['name']}"
 
+        out_url = ch.get("stream_url") or f"{base_url}/{ch['slug']}/index.m3u8"
         lines.append(extinf)
-        lines.append(f"{base_url}/{ch['slug']}/index.m3u8")
+        lines.append(out_url)
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def generate_proxy_txt(
+    channels: list[dict[str, Any]],
+    base_url: str,
+    *,
+    auto_group: bool = False,
+    epg_lookup: Callable[[str, str], tuple[str | None, str | None]] | None = None,
+    optimize_tvg_name: bool = True,
+) -> str:
+    """Generate a Chinese IPTV TXT playlist grouped by 'Group,#genre#'."""
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    group_order: list[str] = []
+
+    for ch in channels:
+        if "resolved_extras" in ch and isinstance(ch["resolved_extras"], dict):
+            ext = ch["resolved_extras"]
+        elif auto_group or epg_lookup is not None:
+            ext = resolve_channel_metadata(
+                ch,
+                auto_group=auto_group,
+                auto_logo=False,
+                epg_lookup=epg_lookup,
+                optimize_tvg_name=optimize_tvg_name,
+            )
+        else:
+            ext = ch.get("extras") or {}
+
+        grp = (ext.get("group-title") or "其他频道").replace(",", " ").strip() or "其他频道"
+        if grp not in grouped:
+            grouped[grp] = []
+            group_order.append(grp)
+
+        clean_name = ch["name"].replace(",", " ").strip() or ch["slug"]
+        out_url = ch.get("stream_url") or f"{base_url}/{ch['slug']}/index.m3u8"
+        grouped[grp].append((clean_name, out_url))
+
+    lines: list[str] = []
+    for grp in group_order:
+        lines.append(f"{grp},#genre#")
+        for nm, u in grouped[grp]:
+            lines.append(f"{nm},{u}")
         lines.append("")
 
     return "\n".join(lines)

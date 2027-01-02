@@ -4,7 +4,7 @@ WORKDIR /app
 
 COPY requirements.txt .
 
-RUN apk add --no-cache python3 ffmpeg tzdata && \
+RUN apk add --no-cache python3 sqlite-libs ffmpeg tzdata && \
     if [ "$(uname -m)" = "x86_64" ]; then \
         apk add --no-cache libva intel-media-driver libva-intel-driver; \
     fi && \
