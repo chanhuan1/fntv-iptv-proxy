@@ -3,7 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b1120">
 <title>登录 - IPTV Proxy 管理后台</title>
+<link rel="icon" href="/static/icons/favicon.ico?v=2" sizes="48x48">
+<link rel="icon" type="image/svg+xml" href="/static/icons/favicon.svg?v=2">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32x32.png?v=2">
+<link rel="icon" type="image/png" sizes="16x16" href="/static/icons/favicon-16x16.png?v=2">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=2">
+<link rel="manifest" href="/static/site.webmanifest?v=2">
 <style>
   :root {
     --bg: #0f172a;
@@ -39,8 +46,22 @@
     padding: 28px 24px 22px;
     box-shadow: 0 24px 60px rgba(0,0,0,.5);
   }
-  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; }
-  .sub { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
+  .brand-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .brand-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    flex-shrink: 0;
+    display: block;
+    filter: drop-shadow(0 6px 14px rgba(14, 165, 233, .28));
+  }
+  h1 { margin: 0 0 3px; font-size: 19px; font-weight: 700; line-height: 1.25; }
+  .sub { margin: 0; color: var(--muted); font-size: 13px; }
   label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   .pw-row { display: flex; gap: 8px; margin-bottom: 14px; }
   input[type="password"], input[type="text"] {
@@ -98,8 +119,13 @@
 </head>
 <body>
 <div class="box">
-  <h1>IPTV Proxy 后台登录</h1>
-  <p class="sub">请输入管理密码进入 IPTV 管理控制台</p>
+  <div class="brand-head">
+    <img src="/static/icons/logo.svg" alt="IPTV Proxy" width="44" height="44" class="brand-icon">
+    <div>
+      <h1>IPTV Proxy 后台登录</h1>
+      <p class="sub">请输入管理密码进入 IPTV 管理控制台</p>
+    </div>
+  </div>
   <div class="msg" id="msg"></div>
   <form id="login-form" autocomplete="off">
     <label for="pw">管理密码</label>

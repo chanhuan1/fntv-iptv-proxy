@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ import threading
 from typing import Any, BinaryIO
 from urllib.parse import quote
 
-from flask import Flask, Response, abort, jsonify, redirect, request
+from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory
 from waitress import create_server
 
 from iptv_proxy.auth import AdminAuthManager, verify_stream_token
@@ -77,6 +78,11 @@ _SEGMENT_RE = re.compile(r"^seg_(?:\d+_)?\d+\.ts$")
 _FORWARDED_PROTO_RE = re.compile(r"(?:^|[;,\s])proto=(https?)(?:[;,\s]|$)", re.IGNORECASE)
 _SESSION_COOKIE_NAME = "iptv_admin_session"
 _STATIC_DIR = str(Path(__file__).resolve().parent / "iptv_proxy" / "static")
+_ICONS_DIR = str(Path(__file__).resolve().parent / "iptv_proxy" / "static" / "icons")
+
+# Ensure Alpine/minimal containers serve Web App Manifest and SVG with standard MIME types
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("image/svg+xml", ".svg")
 
 __all__ = [
     "AdminAuthManager",
@@ -1151,6 +1157,27 @@ def create_app(manager: ProxyManager | None = None) -> Flask:
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify(res)
+
+    # ------------------------------------------------------------------
+    # Brand & Web Icon Root Endpoints
+    # ------------------------------------------------------------------
+    @flask_app.route("/favicon.ico")
+    def serve_favicon() -> Response:
+        return send_from_directory(
+            _ICONS_DIR,
+            "favicon.ico",
+            mimetype="image/x-icon",
+            max_age=86400,
+        )
+
+    @flask_app.route("/apple-touch-icon.png")
+    def serve_apple_touch_icon() -> Response:
+        return send_from_directory(
+            _ICONS_DIR,
+            "apple-touch-icon.png",
+            mimetype="image/png",
+            max_age=86400,
+        )
 
     # ------------------------------------------------------------------
     # Web Dashboard Entry

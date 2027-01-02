@@ -805,6 +805,83 @@ class TestIPTVManagementPlatform(unittest.TestCase):
         # Existing source is completely intact after rollback!
         self.assertEqual(len(client.get("/api/sources").get_json()["sources"]), 1)
 
+    def test_brand_icons_favicons_and_manifest(self) -> None:
+        mgr, flask_app = self._make_manager(with_local_m3u=False, admin_password="BrandPass#2027")
+        anon = flask_app.test_client()
+
+        # Root favicon & apple-touch-icon are publicly accessible even when admin auth is enabled
+        with anon.get("/favicon.ico") as r_ico:
+            self.assertEqual(r_ico.status_code, 200)
+            self.assertIn("icon", r_ico.content_type)
+            self.assertTrue(r_ico.data.startswith(b"\x00\x00\x01\x00"))
+        with anon.head("/favicon.ico") as r_ico_head:
+            self.assertEqual(r_ico_head.status_code, 200)
+        with anon.get("/apple-touch-icon.png") as r_apple:
+            self.assertEqual(r_apple.status_code, 200)
+            self.assertEqual(r_apple.mimetype, "image/png")
+            self.assertTrue(r_apple.data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Complete icon asset suite & webmanifest served from /static/
+        svg_assets = ("/static/icons/logo.svg", "/static/icons/favicon.svg")
+        for asset in svg_assets:
+            with anon.get(asset) as r:
+                self.assertEqual(r.status_code, 200, msg=f"Missing {asset}")
+                self.assertEqual(r.mimetype, "image/svg+xml")
+                text = r.get_data(as_text=True)
+                self.assertIn("<svg", text)
+                self.assertIn("</svg>", text)
+
+        png_assets = (
+            "/static/icons/favicon-16x16.png",
+            "/static/icons/favicon-32x32.png",
+            "/static/icons/apple-touch-icon.png",
+            "/static/icons/icon-192.png",
+            "/static/icons/icon-512.png",
+            "/static/icons/icon-maskable-512.png",
+        )
+        for asset in png_assets:
+            with anon.get(asset) as r:
+                self.assertEqual(r.status_code, 200, msg=f"Missing {asset}")
+                self.assertEqual(r.mimetype, "image/png")
+                self.assertTrue(r.data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        with anon.get("/static/site.webmanifest") as r_man:
+            self.assertEqual(r_man.status_code, 200)
+            self.assertIn("manifest+json", r_man.content_type)
+            manifest = json.loads(r_man.get_data(as_text=True))
+            self.assertEqual(manifest["short_name"], "IPTV Proxy")
+            self.assertGreaterEqual(len(manifest["icons"]), 3)
+            for icon in manifest["icons"]:
+                with anon.get(icon["src"]) as r_ic:
+                    self.assertEqual(r_ic.status_code, 200, msg=f"Broken manifest icon {icon['src']}")
+
+        # Login page includes full favicon tags, manifest, and brand logo
+        login_html = anon.get("/login").get_data(as_text=True)
+        for snippet in (
+            'href="/static/icons/favicon.ico?v=2"',
+            'href="/static/icons/favicon.svg?v=2"',
+            'href="/static/icons/favicon-32x32.png?v=2"',
+            'href="/static/icons/favicon-16x16.png?v=2"',
+            'href="/static/icons/apple-touch-icon.png?v=2"',
+            'href="/static/site.webmanifest?v=2"',
+            'src="/static/icons/logo.svg"',
+        ):
+            self.assertIn(snippet, login_html)
+
+        # Authenticated dashboard also includes full favicon tags, manifest, and sidebar brand logo
+        self.assertEqual(anon.post("/api/login", json={"password": "BrandPass#2027"}).status_code, 200)
+        dash_html = anon.get("/").get_data(as_text=True)
+        for snippet in (
+            'href="/static/icons/favicon.ico?v=2"',
+            'href="/static/icons/favicon.svg?v=2"',
+            'href="/static/icons/favicon-32x32.png?v=2"',
+            'href="/static/icons/favicon-16x16.png?v=2"',
+            'href="/static/icons/apple-touch-icon.png?v=2"',
+            'href="/static/site.webmanifest?v=2"',
+            'src="/static/icons/logo.svg"',
+        ):
+            self.assertIn(snippet, dash_html)
+
 
 if __name__ == "__main__":
     unittest.main()
